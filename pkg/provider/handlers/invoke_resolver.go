@@ -56,7 +56,7 @@ type InvokeResolver struct {
 	client        *containerd.Client
 	cni           gocni.CNI
 	fs            *FunctionStore
-	materializeFn func(context.Context, SoleHold) bool
+	materializeFn func(context.Context, SoleHold) PublicationOutcome
 }
 
 // Define DependencyInfo struct to match the JSON structure
@@ -257,10 +257,9 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 		}
 		if i.fs.AtReplicaBudget(actualFunctionName) {
 			if hold, ok := i.fs.NextIdleSoleHold(actualFunctionName); ok {
-				published := i.materialize(ctx, hold)
-				i.fs.FinishSoleAttempt(hold.IP, published)
-				log.Printf("[Invoke] %s", MaterializeSummary(hold, published))
-				if published {
+				outcome := i.materialize(ctx, hold)
+				i.fs.CompleteSolePublication(hold, outcome.Status, outcome.Version)
+				if outcome.Status == "published" || outcome.Status == "backed" {
 					continue
 				}
 			}
@@ -320,7 +319,10 @@ func (i *InvokeResolver) noteDirectHold(ctx context.Context, ip string) {
 	i.fs.NoteSoleHold(hold)
 }
 
-func (i *InvokeResolver) materialize(ctx context.Context, hold SoleHold) bool {
+func (i *InvokeResolver) materialize(ctx context.Context, hold SoleHold) PublicationOutcome {
+	if ctx.Err() != nil {
+		return PublicationOutcome{Status: "unknown"}
+	}
 	if i.materializeFn != nil {
 		return i.materializeFn(ctx, hold)
 	}

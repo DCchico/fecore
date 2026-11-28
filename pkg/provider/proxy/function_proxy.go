@@ -283,7 +283,7 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 		// Set releaseLocalState based on whether we're transitioning
 		releaseLocalState = (stateLocation != "direct")
 	} else if stateLocation == "direct" && dependentStateLocation != "direct" {
-		// Shared Memory → Direct transition: reserve the current container for future dependencies
+		// Shared Memory → Direct transition: reserve the current container for future dependencies.
 		log.Printf("[function_proxy] Shared Memory → Direct transition detected for function %s", functionName)
 		reserveLocalState = true
 	}
@@ -302,6 +302,9 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	// Accept is before replica resolution, so provider queue time stays inside
 	// the interval the function measures to its first timestamp.
 	acceptAt := time.Now()
+	if reserveLocalState && handlers.ReadOnlyTimeline(bodyBytes) {
+		reserveLocalState = false
+	}
 	if hold, ok := handlers.SoleHoldFromRequest(bodyBytes, stateLocation); ok {
 		ctx = handlers.ContextWithSoleHold(ctx, hold)
 	}
@@ -594,7 +597,11 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 
 	ip = strings.Split(functionAddr.Host, ":")[0]
 	if publishedToSharedMemory(functionBody) {
-		fs.ReleaseDirectReservation(ip)
+		if key, version, ok := handlers.PublishedKey(bodyBytes, functionBody); ok {
+			fs.ReleasePublishedKey(ip, key, version)
+		} else {
+			fs.ReleaseDirectReservation(ip)
+		}
 		log.Printf("[function_proxy] published object released direct hold requestID=%s ip=%s", requestID, ip)
 	}
 	if proxyReq != nil && proxyReq.URL != nil {

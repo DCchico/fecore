@@ -16,12 +16,17 @@ import (
 // container IP is the only replica that can publish it. A free scheduler
 // slot is not permission to overwrite that replica.
 type SoleHold struct {
-	IP        string
-	StateKey  string
-	StateType string
-	Namespace string
-	Seq       int
-	Keep      bool
+	IP         string
+	StateKey   string
+	StateType  string
+	Namespace  string
+	Seq        int
+	Keep       bool
+	Container  string
+	Lease      string
+	Generation uint64
+	Done       bool
+	Unknown    bool
 }
 
 type soleHoldContextKey struct{}
@@ -50,12 +55,19 @@ func SoleHoldFromRequest(body []byte, stateLocation string) (SoleHold, bool) {
 		return SoleHold{}, false
 	}
 	var doc struct {
+		Op        string `json:"op"`
 		StateKey  string `json:"state_key"`
 		StateType string `json:"state_type"`
 		Namespace string `json:"namespace"`
 		Seq       int    `json:"seq"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil || doc.StateKey == "" || doc.StateType == "" {
+		return SoleHold{}, false
+	}
+	// A read does not create a sole copy. A read of an already published
+	// version must not pin a replica, and a read of a dirty version keeps
+	// the hold the write already recorded.
+	if doc.Op == "read_user" || doc.Op == "read_home" {
 		return SoleHold{}, false
 	}
 	return SoleHold{
@@ -67,16 +79,59 @@ func SoleHoldFromRequest(body []byte, stateLocation string) (SoleHold, bool) {
 	}, true
 }
 
+// PublicationOutcome is the owner's attested result for one pressure read.
+// unknown means the process may still be running. failed means it stopped
+// without publishing this version. backed means this exact version is already
+// in shared memory. published means this call wrote that version.
+type PublicationOutcome struct {
+	Status  string
+	Version int
+	Bytes   int
+}
+
 func (fs *FunctionStore) ensureSoleMaps() {
 	if fs.soleHolds == nil {
 		fs.soleHolds = map[string]SoleHold{}
 	}
-	if fs.soleBusy == nil {
-		fs.soleBusy = map[string]bool{}
+	if fs.extraHolds == nil {
+		fs.extraHolds = map[string][]SoleHold{}
+	}
+	if fs.soleLease == nil {
+		fs.soleLease = map[string]SoleHold{}
+	}
+	if fs.generation == nil {
+		fs.generation = map[string]uint64{}
 	}
 }
 
-// NoteSoleHold remembers the unpublished object on this container.
+// ReadOnlyTimeline reports a timeline read. Reads do not reserve a replica.
+// PublishedKey is the timeline identity this business call wrote.
+func PublishedKey(requestBody, responseBody []byte) (string, int, bool) {
+	var req struct {
+		StateKey string `json:"state_key"`
+	}
+	var resp struct {
+		Version int `json:"version"`
+	}
+	if json.Unmarshal(requestBody, &req) != nil || req.StateKey == "" {
+		return "", 0, false
+	}
+	_ = json.Unmarshal(responseBody, &resp)
+	return req.StateKey, resp.Version, true
+}
+
+func ReadOnlyTimeline(body []byte) bool {
+	var doc struct {
+		Op string `json:"op"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return false
+	}
+	return doc.Op == "read_user" || doc.Op == "read_home"
+}
+
+// NoteSoleHold remembers one unpublished key. A second key on the same
+// container is kept separately. An in-flight publication lease is not replaced.
 func (fs *FunctionStore) NoteSoleHold(hold SoleHold) {
 	if fs == nil || hold.IP == "" || hold.StateKey == "" {
 		return
@@ -84,20 +139,40 @@ func (fs *FunctionStore) NoteSoleHold(hold SoleHold) {
 	fs.dfMu.Lock()
 	defer fs.dfMu.Unlock()
 	fs.ensureSoleMaps()
-	fs.soleHolds[hold.IP] = hold
+	if lease, busy := fs.soleLease[hold.IP]; busy && !lease.Done && lease.StateKey == hold.StateKey {
+		return
+	}
+	if current, ok := fs.soleHolds[hold.IP]; ok && current.StateKey != "" && current.StateKey != hold.StateKey {
+		fs.extraHolds[hold.IP] = appendUniqueHold(fs.extraHolds[hold.IP], hold)
+	} else {
+		fs.soleHolds[hold.IP] = hold
+	}
+	if !contains(fs.dependentContainers, hold.IP) {
+		fs.dependentContainers = append(fs.dependentContainers, hold.IP)
+	}
 }
 
-func (fs *FunctionStore) clearSoleHoldLocked(ip string) {
-	if fs.soleHolds != nil {
-		delete(fs.soleHolds, ip)
+func appendUniqueHold(list []SoleHold, hold SoleHold) []SoleHold {
+	for i, item := range list {
+		if item.StateKey == hold.StateKey {
+			list[i] = hold
+			return list
+		}
 	}
-	if fs.soleBusy != nil {
-		delete(fs.soleBusy, ip)
-	}
+	return append(list, hold)
 }
 
-// NextIdleSoleHold selects one idle reserved container that can publish its
-// own object. The container stays reserved until that publication succeeds.
+func (fs *FunctionStore) hasAnyHoldLocked(ip string) bool {
+	if hold, ok := fs.soleHolds[ip]; ok && hold.StateKey != "" {
+		return true
+	}
+	return len(fs.extraHolds[ip]) > 0
+}
+
+// NextIdleSoleHold claims the owning container the same way a business call
+// does: it leaves the idle set and enters the active set under one lock.
+// GetInvocationDetails therefore reports the owner as running until the
+// publication lease completes.
 func (fs *FunctionStore) NextIdleSoleHold(fn string) (SoleHold, bool) {
 	fs.dfMu.Lock()
 	defer fs.dfMu.Unlock()
@@ -106,32 +181,174 @@ func (fs *FunctionStore) NextIdleSoleHold(fn string) (SoleHold, bool) {
 		return SoleHold{}, false
 	}
 	fs.ensureSoleMaps()
-	for _, ip := range function.idleReplicas {
+	for name, ip := range function.idleReplicas {
 		hold, ok := fs.soleHolds[ip]
-		if !ok || hold.StateKey == "" || fs.soleBusy[ip] || !contains(fs.dependentContainers, ip) {
+		if !ok || hold.StateKey == "" || !contains(fs.dependentContainers, ip) {
 			continue
 		}
-		fs.soleBusy[ip] = true
+		if lease, busy := fs.soleLease[ip]; busy && !lease.Done {
+			continue
+		}
+		delete(function.idleReplicas, name)
+		if function.idleReplicasTs != nil {
+			delete(function.idleReplicasTs, name)
+		}
+		if function.activeReplicas == nil {
+			function.activeReplicas = map[string]string{}
+		}
+		function.activeReplicas[name] = ip
+		if fs.generation[ip] == 0 {
+			fs.generation[ip] = 1
+		}
+		fs.nextLease++
 		hold.IP = ip
+		hold.Container = name
+		hold.Lease = fmt.Sprintf("pub-%d", fs.nextLease)
+		hold.Generation = fs.generation[ip]
+		hold.Done = false
+		fs.soleLease[ip] = hold
+		fs.soleHolds[ip] = hold
 		return hold, true
 	}
 	return SoleHold{}, false
 }
 
-// FinishSoleAttempt ends one publication attempt. The reservation remains
-// unless the owner published the object.
-func (fs *FunctionStore) FinishSoleAttempt(ip string, published bool) {
+// ReplaceContainer records that this IP now belongs to a new container.
+// Leases captured under the previous generation cannot release its state.
+func (fs *FunctionStore) ReplaceContainer(ip, newName string) {
 	fs.dfMu.Lock()
 	defer fs.dfMu.Unlock()
 	fs.ensureSoleMaps()
-	delete(fs.soleBusy, ip)
-	if !published {
-		return
+	fs.generation[ip]++
+	if fs.generation[ip] == 0 {
+		fs.generation[ip] = 1
 	}
-	if contains(fs.dependentContainers, ip) {
+	for _, function := range fs.deployedFunctions {
+		if function == nil {
+			continue
+		}
+		for name, candidate := range function.idleReplicas {
+			if candidate == ip {
+				delete(function.idleReplicas, name)
+				function.idleReplicas[newName] = ip
+			}
+		}
+		for name, candidate := range function.activeReplicas {
+			if candidate == ip {
+				delete(function.activeReplicas, name)
+				function.activeReplicas[newName] = ip
+			}
+		}
+	}
+}
+
+// CompleteSolePublication applies one lease. A mismatched lease, version,
+// key, or container generation does not change a newer hold.
+func (fs *FunctionStore) CompleteSolePublication(lease SoleHold, status string, version int) string {
+	fs.dfMu.Lock()
+	defer fs.dfMu.Unlock()
+	fs.ensureSoleMaps()
+	current, ok := fs.soleLease[lease.IP]
+	if !ok || current.Done || current.Lease != lease.Lease || current.StateKey != lease.StateKey || current.Seq != lease.Seq || current.Generation != lease.Generation || fs.generation[lease.IP] != lease.Generation {
+		log.Printf("[sole-hold] id=%s state_key=%s version=%d generation=%d lease=%s status=stale reservation=kept", lease.Lease, lease.StateKey, lease.Seq, lease.Generation, lease.Lease)
+		return "stale"
+	}
+	transition := "kept"
+	switch status {
+	case "unknown":
+		fs.quarantineLocked(current)
+		current.Done = true
+		current.Unknown = true
+		fs.soleLease[lease.IP] = current
+		transition = "quarantined"
+	case "published", "backed":
+		if version == lease.Seq && lease.Seq > 0 {
+			fs.dropKeyLocked(lease.IP, lease.StateKey)
+			transition = "released"
+		}
+		fs.returnIdleLocked(current)
+		delete(fs.soleLease, lease.IP)
+	default:
+		fs.returnIdleLocked(current)
+		delete(fs.soleLease, lease.IP)
+	}
+	log.Printf("[sole-hold] id=%s state_key=%s version=%d generation=%d lease=%s status=%s attested=%d reservation=%s", lease.Lease, lease.StateKey, lease.Seq, lease.Generation, lease.Lease, status, version, transition)
+	return transition
+}
+
+func (fs *FunctionStore) dropKeyLocked(ip, stateKey string) {
+	if hold, ok := fs.soleHolds[ip]; ok && hold.StateKey == stateKey {
+		delete(fs.soleHolds, ip)
+		if next := fs.extraHolds[ip]; len(next) > 0 {
+			fs.soleHolds[ip] = next[0]
+			fs.extraHolds[ip] = next[1:]
+		}
+	} else if list := fs.extraHolds[ip]; len(list) > 0 {
+		kept := list[:0]
+		for _, item := range list {
+			if item.StateKey != stateKey {
+				kept = append(kept, item)
+			}
+		}
+		fs.extraHolds[ip] = kept
+	}
+	if !fs.hasAnyHoldLocked(ip) && contains(fs.dependentContainers, ip) {
 		fs.dependentContainers = remove(fs.dependentContainers, ip)
 	}
-	delete(fs.soleHolds, ip)
+}
+
+func (fs *FunctionStore) returnIdleLocked(lease SoleHold) {
+	for _, function := range fs.deployedFunctions {
+		if function == nil || function.activeReplicas == nil {
+			continue
+		}
+		name := ""
+		for candidate, ip := range function.activeReplicas {
+			if ip == lease.IP && (lease.Container == "" || candidate == lease.Container) {
+				name = candidate
+				break
+			}
+		}
+		if name == "" {
+			continue
+		}
+		delete(function.activeReplicas, name)
+		if function.idleReplicas == nil {
+			function.idleReplicas = map[string]string{}
+		}
+		function.idleReplicas[name] = lease.IP
+		return
+	}
+}
+
+func (fs *FunctionStore) quarantineLocked(lease SoleHold) {
+	for _, function := range fs.deployedFunctions {
+		if function == nil || function.activeReplicas == nil {
+			continue
+		}
+		for name, ip := range function.activeReplicas {
+			if ip == lease.IP {
+				delete(function.activeReplicas, name)
+				return
+			}
+		}
+	}
+}
+
+// ReleasePublishedKey drops one acknowledged key. Other sole copies on the
+// same container stay reserved. A version that does not match the hold is ignored.
+func (fs *FunctionStore) ReleasePublishedKey(ip, stateKey string, version int) {
+	fs.dfMu.Lock()
+	defer fs.dfMu.Unlock()
+	fs.ensureSoleMaps()
+	if lease, ok := fs.soleLease[ip]; ok && !lease.Done {
+		return
+	}
+	hold, ok := fs.soleHolds[ip]
+	if ok && hold.StateKey == stateKey && version > 0 && hold.Seq > 0 && hold.Seq != version {
+		return
+	}
+	fs.dropKeyLocked(ip, stateKey)
 }
 
 func materializeReadOp(stateType string) string {
@@ -156,13 +373,32 @@ func materializeSucceeded(body []byte) bool {
 	return doc.Access == "shared_memory" || doc.Access == "remote" || doc.PublishBytes > 0
 }
 
+func classifyPublication(body []byte, hold SoleHold) PublicationOutcome {
+	var doc struct {
+		OK           bool   `json:"ok"`
+		Access       string `json:"access"`
+		PublishBytes int    `json:"publish_bytes"`
+		Version      int    `json:"version"`
+	}
+	if json.Unmarshal(body, &doc) != nil || !doc.OK || hold.Seq <= 0 || doc.Version != hold.Seq {
+		return PublicationOutcome{Status: "failed", Version: doc.Version, Bytes: doc.PublishBytes}
+	}
+	if (doc.Access == "shared_memory" || doc.Access == "remote") && doc.PublishBytes > 0 {
+		return PublicationOutcome{Status: "published", Version: doc.Version, Bytes: doc.PublishBytes}
+	}
+	if doc.Access == "direct" && doc.PublishBytes == 0 {
+		return PublicationOutcome{Status: "backed", Version: doc.Version, Bytes: 0}
+	}
+	return PublicationOutcome{Status: "failed", Version: doc.Version, Bytes: doc.PublishBytes}
+}
+
 // MaterializeSoleCopy asks the owning container to publish its unpublished
 // timeline. The call does not take a second replica slot. A direct response
 // with no publication leaves the reservation in place.
-func MaterializeSoleCopy(ctx context.Context, hold SoleHold) bool {
+func MaterializeSoleCopy(ctx context.Context, hold SoleHold) PublicationOutcome {
 	op := materializeReadOp(hold.StateType)
 	if op == "" || hold.IP == "" || hold.StateKey == "" {
-		return false
+		return PublicationOutcome{Status: "failed"}
 	}
 	payload, err := json.Marshal(map[string]interface{}{
 		"op":             op,
@@ -175,7 +411,7 @@ func MaterializeSoleCopy(ctx context.Context, hold SoleHold) bool {
 		"limit":          10,
 	})
 	if err != nil {
-		return false
+		return PublicationOutcome{Status: "failed"}
 	}
 	host := hold.IP
 	if _, _, err := net.SplitHostPort(host); err != nil {
@@ -185,7 +421,7 @@ func MaterializeSoleCopy(ctx context.Context, hold SoleHold) bool {
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, "http://"+host+"/", bytes.NewReader(payload))
 	if err != nil {
-		return false
+		return PublicationOutcome{Status: "unknown"}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	// The timeline image copies these headers over the JSON fields.
@@ -193,21 +429,15 @@ func MaterializeSoleCopy(ctx context.Context, hold SoleHold) bool {
 	req.Header.Set("dependent-state-location", "direct")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		log.Printf("[sole-hold] materialize %s ip=%s err=%v", hold.StateKey, hold.IP, err)
-		return false
+		return PublicationOutcome{Status: "unknown"}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		log.Printf("[sole-hold] materialize %s ip=%s status=%d err=%v", hold.StateKey, hold.IP, resp.StatusCode, err)
-		return false
+	if err != nil {
+		return PublicationOutcome{Status: "unknown"}
 	}
-	ok := materializeSucceeded(body)
-	log.Printf("[sole-hold] materialize %s ip=%s published=%t", hold.StateKey, hold.IP, ok)
-	return ok
-}
-
-// MaterializeSummary is the log line for one pressure publication.
-func MaterializeSummary(hold SoleHold, published bool) string {
-	return fmt.Sprintf("state_key=%s ip=%s published=%t", hold.StateKey, hold.IP, published)
+	if resp.StatusCode != http.StatusOK {
+		return PublicationOutcome{Status: "failed"}
+	}
+	return classifyPublication(body, hold)
 }

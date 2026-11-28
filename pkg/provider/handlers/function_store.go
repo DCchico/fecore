@@ -65,6 +65,10 @@ type FunctionStore struct {
 
 	dependentContainers []string // Dependent containers by IP
 	soleHolds           map[string]SoleHold
+	extraHolds          map[string][]SoleHold
+	soleLease           map[string]SoleHold
+	generation          map[string]uint64
+	nextLease           uint64
 	soleBusy            map[string]bool
 }
 
@@ -106,6 +110,9 @@ func InitFunctionStore(storageManager storage.StorageManager) (*FunctionStore, e
 		invocationDetails:     make(map[string]map[string]map[string]string),
 		invocationDetailsByIP: make(map[string]InvocationInfo),
 		soleHolds:             make(map[string]SoleHold),
+		extraHolds:            make(map[string][]SoleHold),
+		soleLease:             make(map[string]SoleHold),
+		generation:            make(map[string]uint64),
 		soleBusy:              make(map[string]bool),
 	}
 
@@ -732,11 +739,10 @@ func (fs *FunctionStore) RecordInvocationDetails(functionName, vDAGID, sequenceI
 		VDAGID:       vDAGID,
 		SequenceID:   sequenceID,
 	}
-	if releaseLocalState {
+	if releaseLocalState && !fs.hasAnyHoldLocked(containerIP) {
 		if contains(fs.dependentContainers, containerIP) {
 			fs.dependentContainers = remove(fs.dependentContainers, containerIP)
 		}
-		fs.clearSoleHoldLocked(containerIP)
 	}
 	if reserveLocalState {
 		if !contains(fs.dependentContainers, containerIP) {
@@ -754,7 +760,8 @@ func (fs *FunctionStore) ReleaseDirectReservation(containerIP string) {
 	if contains(fs.dependentContainers, containerIP) {
 		fs.dependentContainers = remove(fs.dependentContainers, containerIP)
 	}
-	fs.clearSoleHoldLocked(containerIP)
+	delete(fs.soleHolds, containerIP)
+	delete(fs.extraHolds, containerIP)
 }
 
 // GetInvocationDetails retrieves the container IP and status using functionName, vDAGID, and sequenceID
@@ -777,7 +784,9 @@ func (fs *FunctionStore) GetInvocationDetails(functionName, vDAGID, sequenceID s
 						delete(fs.deployedFunctions[functionName].idleReplicas, name)
 						delete(fs.deployedFunctions[functionName].idleReplicasTs, name)
 						fs.deployedFunctions[functionName].activeReplicas[name] = ip
-						if !contains(fs.dependentContainers, ip) {
+						// A reclaim protects a sole copy only when one is already
+						// recorded. A read of a published object must not pin the budget.
+						if fs.hasAnyHoldLocked(ip) && !contains(fs.dependentContainers, ip) {
 							fs.dependentContainers = append(fs.dependentContainers, ip)
 						}
 						return ip, false
