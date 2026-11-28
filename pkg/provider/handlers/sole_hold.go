@@ -188,6 +188,9 @@ func MaterializeSoleCopy(ctx context.Context, hold SoleHold) bool {
 		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// The timeline image copies these headers over the JSON fields.
+	req.Header.Set("state-location", "shared_memory")
+	req.Header.Set("dependent-state-location", "direct")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		log.Printf("[sole-hold] materialize %s ip=%s err=%v", hold.StateKey, hold.IP, err)

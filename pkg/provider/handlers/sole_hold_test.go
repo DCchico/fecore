@@ -35,8 +35,11 @@ func TestMaterializeRequiresPublication(t *testing.T) {
 
 func TestMaterializeSoleCopyPostsAReadOfTheHeldKey(t *testing.T) {
 	var got []byte
+	var location, dependent string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ = io.ReadAll(r.Body)
+		location = r.Header.Get("state-location")
+		dependent = r.Header.Get("dependent-state-location")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"access":"shared_memory","publish_bytes":20}`))
 	}))
@@ -52,8 +55,11 @@ func TestMaterializeSoleCopyPostsAReadOfTheHeldKey(t *testing.T) {
 		t.Fatal("publication was not accepted")
 	}
 	text := string(got)
-	if !strings.Contains(text, `"state_key":"user-566-home_timeline"`) || !strings.Contains(text, `"op":"read_home"`) || !strings.Contains(text, `"state_location":"shared_memory"`) {
+	if !strings.Contains(text, `"state_key":"user-566-home_timeline"`) || !strings.Contains(text, `"op":"read_home"`) {
 		t.Fatalf("body %s", text)
+	}
+	if location != "shared_memory" || dependent != "direct" {
+		t.Fatalf("headers location=%s dependent=%s", location, dependent)
 	}
 }
 
