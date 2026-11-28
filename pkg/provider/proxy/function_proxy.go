@@ -105,10 +105,15 @@ func invocationReady(ctx context.Context, functionAddr url.URL) (bool, bool) {
 	if err != nil || port != watchdogPort {
 		return true, true
 	}
+	dialStart := time.Now()
 	dialer := net.Dialer{Timeout: 200 * time.Millisecond}
 	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, "5000"))
+	dialMs := time.Since(dialStart).Milliseconds()
 	if err == nil {
 		_ = conn.Close()
+		if dialMs >= 5 {
+			log.Printf("[function_proxy] readiness host=%s dial5000_ms=%d result=accepted", host, dialMs)
+		}
 		return true, true
 	}
 	if ctx.Err() != nil {
@@ -117,7 +122,10 @@ func invocationReady(ctx context.Context, functionAddr url.URL) (bool, bool) {
 	// The four independent applications are the HTTP server on 8080.
 	// of-watchdog also listens there, but it does not identify itself as
 	// the Python runtime, and its upstream is still port 5000.
-	if directPythonListener(ctx, host) {
+	healthStart := time.Now()
+	ready := directPythonListener(ctx, host)
+	log.Printf("[function_proxy] readiness host=%s dial5000_ms=%d result=refused health=%t health_ms=%d", host, dialMs, ready, time.Since(healthStart).Milliseconds())
+	if ready {
 		return true, true
 	}
 	return false, true
