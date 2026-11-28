@@ -173,7 +173,7 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 		deadline := time.Now().Add(30 * time.Second)
 		nextLog := time.Time{}
 		for {
-			sem, err = semaphore.Open(semName, semaphore.O_RDWR, 0666, 0)
+			sem, err = openSharedSemaphore(semName, semaphore.O_RDWR, 0)
 			if err != nil {
 				if strings.Contains(err.Error(), "No such file or directory") {
 					if err := ctx.Err(); err != nil {

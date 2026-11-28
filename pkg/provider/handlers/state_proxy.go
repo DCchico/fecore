@@ -10,12 +10,42 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
 	"github.gatech.edu/faasedge/fecore/pkg/semaphore"
 )
+
+var sharedSemaphoreUmask sync.Mutex
+
+// openSharedSemaphore creates or opens a host-IPC semaphore that the
+// container user can use. The provider runs as root with umask 022, so a
+// requested mode 0666 is created as 0644 unless umask is cleared first.
+// A container uid then receives EACCES, which posix_ipc reports as
+// PermissionsError rather than PermissionError.
+func openSharedSemaphore(name string, flags int, initial uint) (*semaphore.Semaphore, error) {
+	var sem *semaphore.Semaphore
+	var err error
+	if flags&semaphore.O_CREAT != 0 {
+		sharedSemaphoreUmask.Lock()
+		old := syscall.Umask(0)
+		sem, err = semaphore.Open(name, flags, 0666, initial)
+		syscall.Umask(old)
+		sharedSemaphoreUmask.Unlock()
+	} else {
+		sem, err = semaphore.Open(name, flags, 0666, initial)
+	}
+	if err != nil {
+		return nil, err
+	}
+	path := "/dev/shm/sem." + strings.TrimPrefix(name, "/")
+	if chErr := syscall.Chmod(path, 0666); chErr != nil {
+		log.Printf("[StateProxy] Warning: Failed to set semaphore permissions path=%s err=%v", path, chErr)
+	}
+	return sem, nil
+}
 
 // StateProxyHandler handles state management for remote functions
 type StateProxyHandler struct {
@@ -338,11 +368,11 @@ func (h *StateProxyHandler) handleGetState(req *StateRequest) (StateResponse, er
 	currentFrameSemName := fmt.Sprintf("/%s_%s_%d_sem", req.StateID, req.VDAGID, req.FrameID)
 
 	// Create semaphore for current request (READ responsibility #1)
-	semCurrent, err := semaphore.Open(currentFrameSemName, semaphore.O_CREAT|semaphore.O_EXCL, 0666, 0)
+	semCurrent, err := openSharedSemaphore(currentFrameSemName, semaphore.O_CREAT|semaphore.O_EXCL, 0)
 	if err != nil {
 		// If semaphore already exists, try to open it without O_EXCL
 		if strings.Contains(err.Error(), "File exists") {
-			semCurrent, err = semaphore.Open(currentFrameSemName, semaphore.O_RDWR, 0666, 0)
+			semCurrent, err = openSharedSemaphore(currentFrameSemName, semaphore.O_RDWR, 0)
 			if err != nil {
 				return StateResponse{
 					Success: false,
@@ -355,16 +385,9 @@ func (h *StateProxyHandler) handleGetState(req *StateRequest) (StateResponse, er
 				Error:   fmt.Sprintf("Failed to create semaphore for current frame: %v", err),
 			}, nil
 		}
-	} else {
-		// Ensure semaphore has correct permissions for universal access
-		_ = semCurrent
-		semPath := fmt.Sprintf("/dev/shm/sem.%s", strings.TrimPrefix(currentFrameSemName, "/"))
-		if err := syscall.Chmod(semPath, 0666); err != nil {
-			log.Printf("[StateProxy] Warning: Failed to set semaphore permissions: %v", err)
-		}
-		// Keep ownership as root:root but ensure 666 permissions for universal access
 	}
-	// Don't defer semCurrent.Close() here - we need to keep it open for PUT operations
+	// The read creates the semaphore and leaves it open for the matching write.
+	_ = semCurrent
 
 	// For frame 0, just create the semaphore and return empty
 	if req.FrameID == 0 {
@@ -387,7 +410,7 @@ func (h *StateProxyHandler) handleGetState(req *StateRequest) (StateResponse, er
 
 	for {
 		// Try to open existing semaphore for the previous frame
-		semPrev, err = semaphore.Open(prevFrameSemName, semaphore.O_RDWR, 0666, 0)
+		semPrev, err = openSharedSemaphore(prevFrameSemName, semaphore.O_RDWR, 0)
 		if err == nil {
 			break // Semaphore exists, proceed
 		}
@@ -472,24 +495,17 @@ func (h *StateProxyHandler) handlePutState(req *StateRequest) (StateResponse, er
 
 	// Grab semaphore created by current request's read (WRITE responsibility #1)
 	// Try to open existing semaphore first
-	sem, err := semaphore.Open(semName, semaphore.O_RDWR, 0666, 0)
+	sem, err := openSharedSemaphore(semName, semaphore.O_RDWR, 0)
 	if err != nil {
 		// If semaphore doesn't exist, try to create it (for frame 0 case)
 		if strings.Contains(err.Error(), "No such file or directory") {
-			sem, err = semaphore.Open(semName, semaphore.O_CREAT|semaphore.O_RDWR, 0666, 0)
+			sem, err = openSharedSemaphore(semName, semaphore.O_CREAT|semaphore.O_RDWR, 0)
 			if err != nil {
 				return StateResponse{
 					Success: false,
 					Error:   fmt.Sprintf("Failed to create semaphore for write operation: %v", err),
 				}, nil
 			}
-
-			// Ensure semaphore has correct permissions for universal access
-			semPath := fmt.Sprintf("/dev/shm/sem.%s", strings.TrimPrefix(semName, "/"))
-			if err := syscall.Chmod(semPath, 0666); err != nil {
-				log.Printf("[StateProxy] Warning: Failed to set semaphore permissions: %v", err)
-			}
-			// Keep ownership as root:root but ensure 666 permissions for universal access
 		} else {
 			return StateResponse{
 				Success: false,
