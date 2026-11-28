@@ -53,9 +53,10 @@ func pollUntil(ctx context.Context, interval time.Duration, poll func() bool) er
 const watchdogPort = 8080
 
 type InvokeResolver struct {
-	client *containerd.Client
-	cni    gocni.CNI
-	fs     *FunctionStore
+	client        *containerd.Client
+	cni           gocni.CNI
+	fs            *FunctionStore
+	materializeFn func(context.Context, SoleHold) bool
 }
 
 // Define DependencyInfo struct to match the JSON structure
@@ -123,6 +124,7 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 				replicaIP := containerIP
 				coldStart := false
 				i.fs.RecordInvocationDetails(functionName, vDAGID, sequenceID, replicaIP, releaseLocalState, reserveLocalState)
+				i.noteDirectHold(ctx, replicaIP)
 				log.Printf("[Resolve] Recorded invocation dependency details for Function '%s' <vDAGID=%s, sequenceID=%s, containerIP=%s>", functionName, vDAGID, sequenceID, replicaIP)
 
 				urlStr := fmt.Sprintf("http://%s:%d", replicaIP, watchdogPort)
@@ -254,6 +256,14 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 			break
 		}
 		if i.fs.AtReplicaBudget(actualFunctionName) {
+			if hold, ok := i.fs.NextIdleSoleHold(actualFunctionName); ok {
+				published := i.materialize(ctx, hold)
+				i.fs.FinishSoleAttempt(hold.IP, published)
+				log.Printf("[Invoke] %s", MaterializeSummary(hold, published))
+				if published {
+					continue
+				}
+			}
 			log.Printf("[Invoke] no eligible replica for Function '%s' within the deployed budget; waiting <requestID=%s>", function.name, requestID)
 			if !sleepWithin(ctx, 10*time.Millisecond) {
 				return url.URL{}, false, false, fmt.Errorf("no eligible replica: %w", ctx.Err())
@@ -287,6 +297,7 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 
 	// Record the invocation details
 	i.fs.RecordInvocationDetails(functionName, vDAGID, sequenceID, replicaIP, releaseLocalState, reserveLocalState)
+	i.noteDirectHold(ctx, replicaIP)
 	log.Printf("[Resolve] Recorded invocation dependency details for Function '%s' <vDAGID=%s, sequenceID=%s, containerIP=%s>", functionName, vDAGID, sequenceID, replicaIP)
 
 	urlStr := fmt.Sprintf("http://%s:%d", replicaIP, watchdogPort)
@@ -298,6 +309,22 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 
 	LogOccupancy("claim", requestID, actualFunctionName, vDAGID, sequenceID, replicaName, replicaIP, "claimed")
 	return *urlRes, coldStart, isInitialized, nil
+}
+
+func (i *InvokeResolver) noteDirectHold(ctx context.Context, ip string) {
+	hold, ok := SoleHoldFromContext(ctx)
+	if !ok {
+		return
+	}
+	hold.IP = ip
+	i.fs.NoteSoleHold(hold)
+}
+
+func (i *InvokeResolver) materialize(ctx context.Context, hold SoleHold) bool {
+	if i.materializeFn != nil {
+		return i.materializeFn(ctx, hold)
+	}
+	return MaterializeSoleCopy(ctx, hold)
 }
 
 func getNamespace(name, defaultNamespace string) string {

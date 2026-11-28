@@ -64,6 +64,8 @@ type FunctionStore struct {
 	invocationDetailsByIP map[string]InvocationInfo
 
 	dependentContainers []string // Dependent containers by IP
+	soleHolds           map[string]SoleHold
+	soleBusy            map[string]bool
 }
 
 // Define a struct to hold invocation information
@@ -103,6 +105,8 @@ func InitFunctionStore(storageManager storage.StorageManager) (*FunctionStore, e
 		statsChan:             make(chan FunctionStat, 100),
 		invocationDetails:     make(map[string]map[string]map[string]string),
 		invocationDetailsByIP: make(map[string]InvocationInfo),
+		soleHolds:             make(map[string]SoleHold),
+		soleBusy:              make(map[string]bool),
 	}
 
 	sFns, err := storageManager.GetAllFunctions()
@@ -732,6 +736,7 @@ func (fs *FunctionStore) RecordInvocationDetails(functionName, vDAGID, sequenceI
 		if contains(fs.dependentContainers, containerIP) {
 			fs.dependentContainers = remove(fs.dependentContainers, containerIP)
 		}
+		fs.clearSoleHoldLocked(containerIP)
 	}
 	if reserveLocalState {
 		if !contains(fs.dependentContainers, containerIP) {
@@ -749,6 +754,7 @@ func (fs *FunctionStore) ReleaseDirectReservation(containerIP string) {
 	if contains(fs.dependentContainers, containerIP) {
 		fs.dependentContainers = remove(fs.dependentContainers, containerIP)
 	}
+	fs.clearSoleHoldLocked(containerIP)
 }
 
 // GetInvocationDetails retrieves the container IP and status using functionName, vDAGID, and sequenceID

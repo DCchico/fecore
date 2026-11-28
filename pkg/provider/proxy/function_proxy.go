@@ -302,6 +302,9 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	// Accept is before replica resolution, so provider queue time stays inside
 	// the interval the function measures to its first timestamp.
 	acceptAt := time.Now()
+	if hold, ok := handlers.SoleHoldFromRequest(bodyBytes, stateLocation); ok {
+		ctx = handlers.ContextWithSoleHold(ctx, hold)
+	}
 	functionAddr, coldStart, isInitialized, resolveErr := resolver.Resolve(functionName, requestID, dependencies, vDAGID, sequenceID, releaseLocalState, reserveLocalState, dataCentricDependency, ctx)
 	var replicaReleased bool
 	var quarantined bool
