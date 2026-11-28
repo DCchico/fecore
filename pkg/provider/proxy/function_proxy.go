@@ -305,6 +305,9 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	if reserveLocalState && handlers.ReadOnlyTimeline(bodyBytes) {
 		reserveLocalState = false
 	}
+	if handlers.ReadOnlyTimeline(bodyBytes) {
+		ctx = handlers.ContextSkipGenericReserve(ctx)
+	}
 	if hold, ok := handlers.SoleHoldFromRequest(bodyBytes, stateLocation); ok {
 		ctx = handlers.ContextWithSoleHold(ctx, hold)
 	}

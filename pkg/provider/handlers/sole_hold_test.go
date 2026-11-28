@@ -226,6 +226,152 @@ func TestSecondKeySurvivesPublicationOfTheFirst(t *testing.T) {
 	}
 }
 
+func TestReviewTrackFirstDirectReuseKeepsSoleCopyReserved(t *testing.T) {
+	fs, err := InitFunctionStore(&memStorage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := "10.0.0.9"
+	fs.deployedFunctions["track"] = &Function{name: "track", replicas: 1, deployedReplicas: 1, activeReplicas: map[string]string{}, idleReplicas: map[string]string{"track-a": ip}, idleReplicasTs: map[string]time.Time{}}
+	fs.RecordInvocationDetails("track", "camera-A", "1", ip, false, false)
+	got, running := fs.GetInvocationDetails("track", "camera-A", "1")
+	if got != ip || running {
+		t.Fatal("setup: direct consumer could not claim producer")
+	}
+	fs.RecordInvocationDetails("track", "camera-A", "2", ip, false, false)
+	if err := fs.ReleaseReplica("track", ip, "consumer", "camera-A", "2"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, claimed, err := fs.GetIdleReplicaAtomic("track", "unrelated-camera")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed {
+		t.Fatal("unrelated camera claimed the container holding Track's new direct-only state")
+	}
+}
+
+func TestTrackDirectWritesStayReservedThroughResolver(t *testing.T) {
+	fs, err := InitFunctionStore(&memStorage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := "10.0.0.9"
+	fs.deployedFunctions["track"] = &Function{name: "track", replicas: 1, deployedReplicas: 1, activeReplicas: map[string]string{}, idleReplicas: map[string]string{"track-a": ip}, idleReplicasTs: map[string]time.Time{}}
+	// Shared-memory producer: no dirty hold and no reservation.
+	fs.RecordInvocationDetails("track", "camera-A", "1", ip, false, false)
+	resolver := NewInvokeResolver(nil, nil, fs)
+	// Proxy direct->direct supplies release=false and reserve=false. Track is
+	// not a Social read, so the context does not skip the generic reservation.
+	for _, seq := range []string{"2", "3"} {
+		prev := "1"
+		if seq == "3" {
+			prev = "2"
+		}
+		if _, _, _, err := resolver.Resolve("track", "write-"+seq, []DependencyInfo{{SenderVDAG: "camera-A", SenderSeq: prev}}, "camera-A", seq, false, false, "", context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.ReleaseReplica("track", ip, "write-"+seq, "camera-A", seq); err != nil {
+			t.Fatal(err)
+		}
+		_, _, claimed, err := fs.GetIdleReplicaAtomic("track", "unrelated")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claimed {
+			t.Fatalf("unrelated camera claimed the container after direct seq %s", seq)
+		}
+	}
+}
+
+func TestSocialReadThroughResolverDoesNotPinPublishedState(t *testing.T) {
+	fs, err := InitFunctionStore(&memStorage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := "10.0.0.9"
+	fs.deployedFunctions["timeline"] = &Function{name: "timeline", replicas: 1, deployedReplicas: 1, activeReplicas: map[string]string{}, idleReplicas: map[string]string{"timeline-a": ip}, idleReplicasTs: map[string]time.Time{}}
+	fs.RecordInvocationDetails("timeline", "user-2-home_timeline", "1", ip, false, false)
+	resolver := NewInvokeResolver(nil, nil, fs)
+	ctx := ContextSkipGenericReserve(context.Background())
+	if _, _, _, err := resolver.Resolve("timeline", "read", []DependencyInfo{{SenderVDAG: "user-2-home_timeline", SenderSeq: "1"}}, "user-2-home_timeline", "0", false, false, "", ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.ReleaseReplica("timeline", ip, "read", "user-2-home_timeline", "0"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, claimed, err := fs.GetIdleReplicaAtomic("timeline", "other-user")
+	if err != nil || !claimed {
+		t.Fatalf("backed social read pinned the pool claimed=%t err=%v", claimed, err)
+	}
+}
+
+func TestDirtySocialReadStaysReservedThroughResolver(t *testing.T) {
+	fs := newTimelineBudgetStore(t)
+	ip := "10.0.0.9"
+	fs.RecordInvocationDetails("timeline", "user-2-home_timeline", "1", ip, false, true)
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-2-home_timeline", StateType: "home_timeline", Namespace: "user:2", Seq: 1, Keep: true})
+	if err := fs.ReleaseReplica("timeline", ip, "write", "user-2-home_timeline", "1"); err != nil {
+		// The write record did not move the replica to active. Put it idle explicitly.
+	}
+	fs.deployedFunctions["timeline"].activeReplicas = map[string]string{}
+	fs.deployedFunctions["timeline"].idleReplicas = map[string]string{"timeline-a": ip}
+	resolver := NewInvokeResolver(nil, nil, fs)
+	ctx := ContextSkipGenericReserve(context.Background())
+	if _, _, _, err := resolver.Resolve("timeline", "read", []DependencyInfo{{SenderVDAG: "user-2-home_timeline", SenderSeq: "1"}}, "user-2-home_timeline", "0", false, false, "", ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.ReleaseReplica("timeline", ip, "read", "user-2-home_timeline", "0"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, claimed, err := fs.GetIdleReplicaAtomic("timeline", "other-user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed {
+		t.Fatal("dirty inherited social state was offered to another namespace")
+	}
+}
+
+func TestMaterializedTransitionReleasesTheDirectReservation(t *testing.T) {
+	fs, err := InitFunctionStore(&memStorage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := "10.0.0.9"
+	fs.deployedFunctions["track"] = &Function{name: "track", replicas: 1, deployedReplicas: 1, activeReplicas: map[string]string{}, idleReplicas: map[string]string{"track-a": ip}, idleReplicasTs: map[string]time.Time{}}
+	fs.RecordInvocationDetails("track", "camera-A", "1", ip, false, false)
+	if _, running := fs.GetInvocationDetails("track", "camera-A", "1"); running {
+		t.Fatal("consumer was already active")
+	}
+	fs.RecordInvocationDetails("track", "camera-A", "2", ip, true, false)
+	if err := fs.ReleaseReplica("track", ip, "consumer", "camera-A", "2"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, claimed, err := fs.GetIdleReplicaAtomic("track", "other")
+	if err != nil || !claimed {
+		t.Fatalf("materialized successor stayed reserved claimed=%t err=%v", claimed, err)
+	}
+}
+
+func TestFunctionDeleteDropsDirectReservations(t *testing.T) {
+	fs, err := InitFunctionStore(&memStorage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := "10.0.0.9"
+	fs.deployedFunctions["track"] = &Function{name: "track", replicas: 1, deployedReplicas: 1, activeReplicas: map[string]string{}, idleReplicas: map[string]string{"track-a": ip}, idleReplicasTs: map[string]time.Time{}}
+	fs.RecordInvocationDetails("track", "camera-A", "1", ip, false, false)
+	fs.GetInvocationDetails("track", "camera-A", "1")
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "camera-A", StateType: "track", Namespace: "camera-A", Seq: 2, Keep: true})
+	if err := fs.RemoveDeployedFunction("track"); err != nil {
+		t.Fatal(err)
+	}
+	if contains(fs.dependentContainers, ip) || fs.hasAnyHoldLocked(ip) {
+		t.Fatal("function delete left a direct reservation")
+	}
+}
+
 func newTimelineBudgetStore(t *testing.T) *FunctionStore {
 	t.Helper()
 	fs, err := InitFunctionStore(&memStorage{})

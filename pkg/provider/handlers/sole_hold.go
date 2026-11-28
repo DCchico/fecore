@@ -31,6 +31,25 @@ type SoleHold struct {
 
 type soleHoldContextKey struct{}
 
+type skipGenericReserveKey struct{}
+
+// ContextSkipGenericReserve marks a Social read. It must not create a new
+// direct-container reservation. Other applications keep the generic reserve.
+func ContextSkipGenericReserve(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, skipGenericReserveKey{}, true)
+}
+
+func skipGenericReserve(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(skipGenericReserveKey{}).(bool)
+	return skip
+}
+
 // ContextWithSoleHold attaches the direct object named by this request.
 func ContextWithSoleHold(ctx context.Context, hold SoleHold) context.Context {
 	if ctx == nil {

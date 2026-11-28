@@ -112,7 +112,7 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 				log.Printf("[Resolve] dependency wait canceled requestID=%s err=%v", requestID, err)
 				return url.URL{}, false, false, fmt.Errorf("dependency wait canceled: %w", err)
 			}
-			containerIP, isRunning := i.fs.GetInvocationDetails(actualFunctionName, dep.SenderVDAG, dep.SenderSeq)
+			containerIP, isRunning := i.fs.claimPredecessor(actualFunctionName, dep.SenderVDAG, dep.SenderSeq, !skipGenericReserve(ctx))
 			if containerIP == "Unknown" {
 				// The recorded container is gone. Another replica does not
 				// hold this predecessor, so the call must not run there.

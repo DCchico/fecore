@@ -309,13 +309,37 @@ func (fs *FunctionStore) RemoveDeployedFunction(name string) error {
 
 	fs.dfMu.Lock()
 	defer fs.dfMu.Unlock()
-	if _, ok := fs.deployedFunctions[name]; ok {
+	if fn, ok := fs.deployedFunctions[name]; ok {
+		var ips []string
+		if fn != nil {
+			for _, ip := range fn.activeReplicas {
+				ips = append(ips, ip)
+			}
+			for _, ip := range fn.idleReplicas {
+				ips = append(ips, ip)
+			}
+		}
 		delete(fs.deployedFunctions, name)
 		fs.dropInvocationDetails(name)
+		fs.dropContainerReservations(ips)
 		log.Printf("[removeDeployedFunction] Removed deployed function '%s'", name)
 		return nil
 	}
 	return fmt.Errorf("[removeDeployedFunction] Unable to locate function %s", name)
+}
+
+// dropContainerReservations forgets direct-state pins for containers that a
+// function delete just removed. The provider process restart used between
+// cells drops the whole store; this covers a delete while the process stays up.
+func (fs *FunctionStore) dropContainerReservations(ips []string) {
+	for _, ip := range ips {
+		if contains(fs.dependentContainers, ip) {
+			fs.dependentContainers = remove(fs.dependentContainers, ip)
+		}
+		delete(fs.soleHolds, ip)
+		delete(fs.extraHolds, ip)
+		delete(fs.soleLease, ip)
+	}
 }
 
 // dropInvocationDetails forgets direct-container records for a removed
@@ -331,6 +355,9 @@ func (fs *FunctionStore) dropInvocationDetails(name string) {
 			if contains(fs.dependentContainers, ip) {
 				fs.dependentContainers = remove(fs.dependentContainers, ip)
 			}
+			delete(fs.soleHolds, ip)
+			delete(fs.extraHolds, ip)
+			delete(fs.soleLease, ip)
 		}
 	}
 	delete(fs.invocationDetails, name)
@@ -766,6 +793,10 @@ func (fs *FunctionStore) ReleaseDirectReservation(containerIP string) {
 
 // GetInvocationDetails retrieves the container IP and status using functionName, vDAGID, and sequenceID
 func (fs *FunctionStore) GetInvocationDetails(functionName, vDAGID, sequenceID string) (string, bool) {
+	return fs.claimPredecessor(functionName, vDAGID, sequenceID, true)
+}
+
+func (fs *FunctionStore) claimPredecessor(functionName, vDAGID, sequenceID string, protect bool) (string, bool) {
 	fs.dfMu.Lock()
 	defer fs.dfMu.Unlock()
 
@@ -784,9 +815,11 @@ func (fs *FunctionStore) GetInvocationDetails(functionName, vDAGID, sequenceID s
 						delete(fs.deployedFunctions[functionName].idleReplicas, name)
 						delete(fs.deployedFunctions[functionName].idleReplicasTs, name)
 						fs.deployedFunctions[functionName].activeReplicas[name] = ip
-						// A reclaim protects a sole copy only when one is already
-						// recorded. A read of a published object must not pin the budget.
-						if fs.hasAnyHoldLocked(ip) && !contains(fs.dependentContainers, ip) {
+						// Writers, including Track and the other applications, reserve
+						// the container that now holds their in-process successor.
+						// A Social read does not create that reservation; an existing
+						// dirty hold is left in place.
+						if (protect || fs.hasAnyHoldLocked(ip)) && !contains(fs.dependentContainers, ip) {
 							fs.dependentContainers = append(fs.dependentContainers, ip)
 						}
 						return ip, false
