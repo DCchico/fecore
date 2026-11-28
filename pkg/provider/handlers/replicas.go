@@ -133,6 +133,9 @@ func createReplica(client *containerd.Client, cni gocni.CNI, fs *FunctionStore, 
 			Options:     []string{"rbind", "ro"},
 		})
 	}
+	if graphMount, ok := readOnlyGraphMount(fn.envVars); ok {
+		mounts = append(mounts, graphMount)
+	}
 
 	name := fn.name + "-" + uuid.New().String()
 

@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/containerd/containerd"
@@ -385,6 +386,32 @@ func getOSMounts() []specs.Mount {
 		Options:     []string{"rbind", "rw"},
 	})
 	return mounts
+}
+
+// readOnlyGraphMount binds a host graph directory when the function asks for
+// one. The BFS image does not contain cit-Patents. The mount is read-only and
+// is absent for every other application.
+func readOnlyGraphMount(env map[string]string) (specs.Mount, bool) {
+	if env == nil {
+		return specs.Mount{}, false
+	}
+	src := env["BFS_GRAPH_SRC"]
+	dst := env["BFS_GRAPH_DST"]
+	if src == "" {
+		return specs.Mount{}, false
+	}
+	if dst == "" {
+		dst = "/app/datasets/cit-Patents"
+	}
+	if !strings.HasPrefix(src, "/") || strings.Contains(src, "..") || !strings.HasPrefix(dst, "/") || strings.Contains(dst, "..") {
+		return specs.Mount{}, false
+	}
+	return specs.Mount{
+		Destination: dst,
+		Type:        "bind",
+		Source:      src,
+		Options:     []string{"rbind", "ro"},
+	}, true
 }
 
 func validateSecrets(secretMountPath string, secrets []string) error {
