@@ -145,6 +145,30 @@ func publishedToSharedMemory(body []byte) bool {
 	return doc.Access == "shared_memory" || doc.Access == "remote" || doc.PublishBytes > 0
 }
 
+// readyForCall keeps one successful invocationReady result for the container
+// that is mapped now. The same rules run for every policy. A new container
+// name, a delete, an idle expiry, or a quarantine misses and checks again.
+// An 8080 watchdog reply is still not enough: only invocationReady decides.
+func readyForCall(ctx context.Context, fs *handlers.FunctionStore, functionAddr url.URL) (bool, bool) {
+	if ctx.Err() != nil {
+		return false, false
+	}
+	host, _, err := net.SplitHostPort(functionAddr.Host)
+	container := ""
+	if err == nil && fs != nil {
+		container = fs.ContainerByIP(host)
+	}
+	if container != "" && fs.WarmReady(container) {
+		log.Printf("[function_proxy] readiness host=%s container=%s result=reused dial5000_ms=0 health_ms=0", host, container)
+		return true, true
+	}
+	ready, retry := invocationReady(ctx, functionAddr)
+	if ready && container != "" && fs.ContainerByIP(host) == container {
+		fs.MarkWarmReady(container)
+	}
+	return ready, retry
+}
+
 func directPythonListener(ctx context.Context, host string) bool {
 	reqCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
@@ -409,7 +433,7 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 			stopProxyRetries(w, requestID, functionName, attempts, connectionRetries, proxyStart, ctx.Err())
 			return
 		}
-		ready, retryHealth := invocationReady(ctx, functionAddr)
+		ready, retryHealth := readyForCall(ctx, fs, functionAddr)
 		if !ready {
 			if !retryHealth {
 				noteAbort("pre_start")

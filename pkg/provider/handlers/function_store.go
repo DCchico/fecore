@@ -64,12 +64,15 @@ type FunctionStore struct {
 	invocationDetailsByIP map[string]InvocationInfo
 
 	dependentContainers []string // Dependent containers by IP
-	soleHolds           map[string]SoleHold
-	extraHolds          map[string][]SoleHold
-	soleLease           map[string]SoleHold
-	generation          map[string]uint64
-	nextLease           uint64
-	soleBusy            map[string]bool
+	// warmReady is one successful readiness observation per container name.
+	// It is not a new monitor: deletion, idle expiry, and quarantine drop it.
+	warmReady  map[string]struct{}
+	soleHolds  map[string]SoleHold
+	extraHolds map[string][]SoleHold
+	soleLease  map[string]SoleHold
+	generation map[string]uint64
+	nextLease  uint64
+	soleBusy   map[string]bool
 }
 
 // Define a struct to hold invocation information
@@ -203,6 +206,7 @@ func (fs *FunctionStore) CleanupDaemon(client *containerd.Client, cni gocni.CNI)
 				log.Println("[CleanupDaemon] Cleaning up replica :", cn)
 				delete(fs.deployedFunctions[name].idleReplicas, cn)
 				delete(fs.deployedFunctions[name].idleReplicasTs, cn)
+				delete(fs.warmReady, cn)
 				deleteReplica(ctx, client, *fs.deployedFunctions[name], cni, cn)
 				fs.deployedFunctions[name].replicas -= 1
 				sendReplicaUpdateAsync(fs.fecoreIP, fs.fecorePort, fs.stateflowIP, fs.stateflowPort, name, -1)
@@ -317,6 +321,14 @@ func (fs *FunctionStore) RemoveDeployedFunction(name string) error {
 			}
 			for _, ip := range fn.idleReplicas {
 				ips = append(ips, ip)
+			}
+		}
+		if fn != nil {
+			for cname := range fn.activeReplicas {
+				delete(fs.warmReady, cname)
+			}
+			for cname := range fn.idleReplicas {
+				delete(fs.warmReady, cname)
 			}
 		}
 		delete(fs.deployedFunctions, name)
@@ -510,6 +522,7 @@ func (fs *FunctionStore) QuarantineReplica(fn, ip, requestID, vdag, seq string) 
 		return fmt.Errorf("[QuarantineReplica] container for %s is not active", ip)
 	}
 	delete(fnState.activeReplicas, cn)
+	delete(fs.warmReady, cn)
 	LogOccupancy("release", requestID, fn, vdag, seq, cn, ip, "unresolved")
 	log.Printf("[QuarantineReplica] container %s request %s left active and was not returned to idle", cn, requestID)
 	return nil
@@ -832,6 +845,48 @@ func (fs *FunctionStore) claimPredecessor(functionName, vDAGID, sequenceID strin
 		}
 	}
 	return "", false
+}
+
+// WarmReady reports a successful readiness check for this container name.
+func (fs *FunctionStore) WarmReady(container string) bool {
+	if fs == nil || container == "" {
+		return false
+	}
+	fs.dfMu.Lock()
+	defer fs.dfMu.Unlock()
+	_, ok := fs.warmReady[container]
+	return ok
+}
+
+// MarkWarmReady stores a successful check only while that container is still mapped.
+func (fs *FunctionStore) MarkWarmReady(container string) {
+	if fs == nil || container == "" {
+		return
+	}
+	fs.dfMu.Lock()
+	defer fs.dfMu.Unlock()
+	if !fs.containerMappedLocked(container) {
+		return
+	}
+	if fs.warmReady == nil {
+		fs.warmReady = map[string]struct{}{}
+	}
+	fs.warmReady[container] = struct{}{}
+}
+
+func (fs *FunctionStore) containerMappedLocked(container string) bool {
+	for _, fn := range fs.deployedFunctions {
+		if fn == nil {
+			continue
+		}
+		if _, ok := fn.activeReplicas[container]; ok {
+			return true
+		}
+		if _, ok := fn.idleReplicas[container]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // ContainerByIP returns the containerd id currently mapped to ip.

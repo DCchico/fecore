@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -362,5 +363,156 @@ func TestResolverDelayConsumesTheOriginalBudget(t *testing.T) {
 	active, idle, replicas := fs.ReplicaSets("fn")
 	if idle != 0 || replicas != 1 {
 		t.Fatalf("deadline expiry idle=%d active=%d replicas=%d", idle, active, replicas)
+	}
+}
+
+func servePythonHealth(t *testing.T, hits *atomic.Int32) *http.Server {
+	t.Helper()
+	if probe, err := net.DialTimeout("tcp", "127.0.0.1:5000", 50*time.Millisecond); err == nil {
+		_ = probe.Close()
+		t.Skip("port 5000 is already accepting")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:8080")
+	if err != nil {
+		t.Skip("port 8080 is already accepting")
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits != nil {
+			hits.Add(1)
+		}
+		w.Header().Set("Server", "BaseHTTP/0.6 Python/3.11.18")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok": true}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	waitForLocalAccept(t, "127.0.0.1:8080")
+	return srv
+}
+
+func TestWarmReadinessStaysWithTheContainer(t *testing.T) {
+	var hits atomic.Int32
+	srv := servePythonHealth(t, &hits)
+	defer srv.Close()
+	addr := url.URL{Host: "127.0.0.1:8080"}
+	fs := handlers.NewActiveReplicaStore("fn", "container-a", "127.0.0.1")
+	ready, retry := readyForCall(context.Background(), fs, addr)
+	if !ready || !retry || hits.Load() != 1 {
+		t.Fatalf("cold ready=%t retry=%t hits=%d", ready, retry, hits.Load())
+	}
+	ready, retry = readyForCall(context.Background(), fs, addr)
+	if !ready || !retry || hits.Load() != 1 {
+		t.Fatalf("warm call repeated the check ready=%t hits=%d", ready, hits.Load())
+	}
+	other := handlers.NewActiveReplicaStore("fn", "container-b", "127.0.0.1")
+	ready, retry = readyForCall(context.Background(), other, addr)
+	if !ready || hits.Load() != 2 {
+		t.Fatalf("new container reused the old observation hits=%d", hits.Load())
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, _ := readyForCall(context.Background(), other, addr)
+			if !ok {
+				t.Error("concurrent warm call was not ready")
+			}
+		}()
+	}
+	wg.Wait()
+	if hits.Load() != 2 {
+		t.Fatalf("concurrent warm calls probed again hits=%d", hits.Load())
+	}
+	fresh := handlers.NewActiveReplicaStore("fn", "container-c", "127.0.0.1")
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			ok, _ := readyForCall(context.Background(), fresh, addr)
+			if !ok {
+				t.Error("concurrent first use was not ready")
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	probes := hits.Load()
+	if probes < 3 {
+		t.Fatalf("concurrent first use did not check the new container hits=%d", probes)
+	}
+	ready, retry = readyForCall(context.Background(), fresh, addr)
+	if !ready || hits.Load() != probes {
+		t.Fatalf("call after the first success probed again hits=%d", hits.Load())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ready, retry = readyForCall(ctx, other, addr)
+	if ready || retry {
+		t.Fatalf("cancelled context ready=%t retry=%t", ready, retry)
+	}
+	if err := fs.QuarantineReplica("fn", "127.0.0.1", "req", "vDAG1", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if fs.WarmReady("container-a") {
+		t.Fatal("quarantine kept the readiness observation")
+	}
+}
+
+func TestWatchdogReadinessIsCachedOnlyAfterPort5000Accepts(t *testing.T) {
+	if probe, err := net.DialTimeout("tcp", "127.0.0.1:5000", 50*time.Millisecond); err == nil {
+		_ = probe.Close()
+		t.Skip("port 5000 is already accepting")
+	}
+	if probe, err := net.DialTimeout("tcp", "127.0.0.1:8080", 50*time.Millisecond); err == nil {
+		_ = probe.Close()
+		t.Skip("port 8080 is already accepting")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	watchdog := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "")
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = watchdog.Serve(ln) }()
+	defer watchdog.Close()
+	waitForLocalAccept(t, "127.0.0.1:8080")
+	fs := handlers.NewActiveReplicaStore("fn", "watch-a", "127.0.0.1")
+	addr := url.URL{Host: "127.0.0.1:8080"}
+	ready, retry := readyForCall(context.Background(), fs, addr)
+	if ready || !retry || fs.WarmReady("watch-a") {
+		t.Fatalf("watchdog without upstream ready=%t retry=%t stored=%t", ready, retry, fs.WarmReady("watch-a"))
+	}
+	up, err := net.Listen("tcp", "127.0.0.1:5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			conn, accErr := up.Accept()
+			if accErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	ready, retry = readyForCall(context.Background(), fs, addr)
+	_ = up.Close()
+	if !ready || !retry || !fs.WarmReady("watch-a") {
+		t.Fatalf("open upstream ready=%t stored=%t", ready, fs.WarmReady("watch-a"))
+	}
+	ready, retry = readyForCall(context.Background(), fs, addr)
+	if !ready {
+		t.Fatal("cached watchdog readiness was dropped while the container remained")
+	}
+	if err := fs.QuarantineReplica("fn", "127.0.0.1", "req", "vDAG1", "1"); err != nil {
+		t.Fatal(err)
+	}
+	ready, retry = readyForCall(context.Background(), fs, addr)
+	if ready || fs.WarmReady("watch-a") {
+		t.Fatalf("quarantined container stayed ready=%t", ready)
 	}
 }
