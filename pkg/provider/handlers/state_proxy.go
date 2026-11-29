@@ -62,11 +62,17 @@ type StateRequest struct {
 	Data    []byte `json:"data,omitempty"`
 }
 
-// StateResponse represents the response for state operations
+// StateResponse represents the response for state operations.
+// The wait fields are same-host monotonic durations. They are omitted when
+// this response did not measure a predecessor read, so a missing field is
+// not a measured zero.
 type StateResponse struct {
-	Success bool   `json:"success"`
-	Data    []byte `json:"data,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Success    bool     `json:"success"`
+	Data       []byte   `json:"data,omitempty"`
+	Error      string   `json:"error,omitempty"`
+	ExistWaitS *float64 `json:"exist_wait_s,omitempty"`
+	ReadyWaitS *float64 `json:"ready_wait_s,omitempty"`
+	ReadS      *float64 `json:"read_s,omitempty"`
 }
 
 // NewStateProxyHandler creates a new state proxy handler
@@ -404,10 +410,11 @@ func (h *StateProxyHandler) handleGetState(req *StateRequest) (StateResponse, er
 	// For frame 1+, check previous request semaphore to see if data is ready (READ responsibility #2)
 	prevFrameSemName := fmt.Sprintf("/%s_%s_%d_sem", req.StateID, req.VDAGID, req.FrameID-1)
 
-	// Wait for semaphore to exist and be ready
+	// Wait for semaphore to exist and be ready. These two clocks are the
+	// predecessor-readiness wait. The shared-memory copy is timed separately.
 	var semPrev *semaphore.Semaphore
 	maxWaitSeconds := 60
-	waitStart := time.Now()
+	existStart := time.Now()
 
 	for {
 		// Try to open existing semaphore for the previous frame
@@ -417,7 +424,7 @@ func (h *StateProxyHandler) handleGetState(req *StateRequest) (StateResponse, er
 		}
 
 		// Check if we've timed out
-		if time.Since(waitStart) >= time.Duration(maxWaitSeconds)*time.Second {
+		if time.Since(existStart) >= time.Duration(maxWaitSeconds)*time.Second {
 			return StateResponse{
 				Success: false,
 				Error:   fmt.Sprintf("Timeout waiting for semaphore %s after %d seconds", prevFrameSemName, maxWaitSeconds),
@@ -427,12 +434,14 @@ func (h *StateProxyHandler) handleGetState(req *StateRequest) (StateResponse, er
 		// Wait a bit before retrying (like your Python 10ms sleep)
 		time.Sleep(10 * time.Millisecond)
 	}
+	existWait := time.Since(existStart)
 
 	// The data-ready wait uses whatever of the 60s budget the exist-wait did not.
-	remain := time.Duration(maxWaitSeconds)*time.Second - time.Since(waitStart)
+	remain := time.Duration(maxWaitSeconds)*time.Second - existWait
 	if remain < 0 {
 		remain = 0
 	}
+	readyStart := time.Now()
 	waitErr := make(chan error, 1)
 	go func() {
 		waitErr <- semPrev.Wait()
@@ -452,9 +461,12 @@ func (h *StateProxyHandler) handleGetState(req *StateRequest) (StateResponse, er
 			Error:   fmt.Sprintf("Timeout waiting for semaphore %s after %d seconds", prevFrameSemName, maxWaitSeconds),
 		}, nil
 	}
+	readyWait := time.Since(readyStart)
 
 	// Read raw data from shared memory for the previous frame
+	readStart := time.Now()
 	data, err := h.readSharedMemory(req.StateID, req.VDAGID, req.FrameID-1)
+	readWait := time.Since(readStart)
 	if err != nil {
 		semPrev.Close()
 		return StateResponse{
@@ -473,11 +485,19 @@ func (h *StateProxyHandler) handleGetState(req *StateRequest) (StateResponse, er
 	// The current frame's semaphore will be released by handlePutState when data is written
 	// Also, don't close semCurrent here - let the PUT operation handle it
 
+	existS := existWait.Seconds()
+	readyS := readyWait.Seconds()
+	readS := readWait.Seconds()
+	log.Printf("[StateProxy] GET_SPLIT vdag=%s frame=%d exist_wait_s=%.6f ready_wait_s=%.6f read_s=%.6f bytes=%d",
+		req.VDAGID, req.FrameID, existS, readyS, readS, len(data))
 	log.Printf("[StateProxy] Successfully retrieved state for %s", req.StateID)
 
 	return StateResponse{
-		Success: true,
-		Data:    data, // Raw data from shared memory
+		Success:    true,
+		Data:       data,
+		ExistWaitS: &existS,
+		ReadyWaitS: &readyS,
+		ReadS:      &readS,
 	}, nil
 }
 
