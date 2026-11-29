@@ -2,10 +2,12 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/containerd/containerd"
@@ -175,7 +177,7 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 		for {
 			sem, err = openSharedSemaphore(semName, semaphore.O_RDWR, 0)
 			if err != nil {
-				if strings.Contains(err.Error(), "No such file or directory") {
+				if errors.Is(err, syscall.ENOENT) {
 					if err := ctx.Err(); err != nil {
 						log.Printf("[Resolve] data-centric wait canceled requestID=%s err=%v", requestID, err)
 						return url.URL{}, false, false, fmt.Errorf("data-centric wait canceled: %w", err)

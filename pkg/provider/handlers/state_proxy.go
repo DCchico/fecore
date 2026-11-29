@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -498,7 +499,7 @@ func (h *StateProxyHandler) handlePutState(req *StateRequest) (StateResponse, er
 	sem, err := openSharedSemaphore(semName, semaphore.O_RDWR, 0)
 	if err != nil {
 		// If semaphore doesn't exist, try to create it (for frame 0 case)
-		if strings.Contains(err.Error(), "No such file or directory") {
+		if errors.Is(err, syscall.ENOENT) {
 			sem, err = openSharedSemaphore(semName, semaphore.O_CREAT|semaphore.O_RDWR, 0)
 			if err != nil {
 				return StateResponse{
