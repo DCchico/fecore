@@ -245,11 +245,13 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 	// already part of it instead of creating another CPU and memory allowance.
 	for {
 		if err := ctx.Err(); err != nil {
+			i.fs.AbandonReplicaWait(actualFunctionName, requestID)
 			return url.URL{}, false, false, fmt.Errorf("no eligible replica: %w", err)
 		}
 		replicaName, replicaIP, hasIdle, err = i.fs.GetIdleReplicaAtomic(actualFunctionName, requestID)
 		if err != nil {
 			log.Printf("[Invoke] Error retrieving idle replica for Function '%s': %s", function.name, err)
+			i.fs.AbandonReplicaWait(actualFunctionName, requestID)
 			return url.URL{}, false, false, err
 		}
 		if hasIdle {
@@ -267,10 +269,12 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 			}
 			log.Printf("[Invoke] no eligible replica for Function '%s' within the deployed budget; waiting <requestID=%s>", function.name, requestID)
 			if !sleepWithin(ctx, 10*time.Millisecond) {
+				i.fs.AbandonReplicaWait(actualFunctionName, requestID)
 				return url.URL{}, false, false, fmt.Errorf("no eligible replica: %w", ctx.Err())
 			}
 			continue
 		}
+		i.fs.AbandonReplicaWait(actualFunctionName, requestID)
 		coldStart = true
 		log.Printf("[Invoke] Creating new replica for Function '%s' <requestID=%s>", function.name, requestID)
 		break

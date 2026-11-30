@@ -73,6 +73,11 @@ type FunctionStore struct {
 	generation map[string]uint64
 	nextLease  uint64
 	soleBusy   map[string]bool
+	// replicaWaiters is the generic idle-replica queue. Arrival order is the
+	// order of the first unsuccessful budget wait, not HTTP dispatch order.
+	// A later caller cannot take the last eligible replica while an earlier
+	// waiter still needs one. Direct-owner claims do not use this queue.
+	replicaWaiters map[string][]string
 }
 
 // Define a struct to hold invocation information
@@ -117,6 +122,7 @@ func InitFunctionStore(storageManager storage.StorageManager) (*FunctionStore, e
 		soleLease:             make(map[string]SoleHold),
 		generation:            make(map[string]uint64),
 		soleBusy:              make(map[string]bool),
+		replicaWaiters:        make(map[string][]string),
 	}
 
 	sFns, err := storageManager.GetAllFunctions()
@@ -332,6 +338,7 @@ func (fs *FunctionStore) RemoveDeployedFunction(name string) error {
 			}
 		}
 		delete(fs.deployedFunctions, name)
+		delete(fs.replicaWaiters, name)
 		fs.dropInvocationDetails(name)
 		fs.dropContainerReservations(ips)
 		log.Printf("[removeDeployedFunction] Removed deployed function '%s'", name)
@@ -716,49 +723,96 @@ func (fs *FunctionStore) AtReplicaBudget(fn string) bool {
 	return function.replicas >= function.deployedReplicas
 }
 
-// GetIdleReplicaAtomic attempts to get an idle replica atomically, returning empty strings if none available
+// GetIdleReplicaAtomic attempts to get an idle replica atomically, returning empty strings if none available.
+// A caller who is already waiting keeps their place. A new caller does not take
+// one of the last eligible replicas that an earlier waiter still needs.
 func (fs *FunctionStore) GetIdleReplicaAtomic(fn string, requestID string) (string, string, bool, error) {
 	defer timec.RecordDuration("(function_store.go) GetIdleReplicaAtomic() <requestID="+requestID+">", time.Now())
 	fs.dfMu.Lock()
 	defer fs.dfMu.Unlock()
+	if fs.replicaWaiters == nil {
+		fs.replicaWaiters = map[string][]string{}
+	}
 
 	function, exists := fs.deployedFunctions[fn]
 	if !exists {
 		return "", "", false, fmt.Errorf("function %s not found", fn)
 	}
 
-	// Check if there are any idle replicas
-	if len(function.idleReplicas) == 0 {
-		return "", "", false, nil
+	queue := fs.replicaWaiters[fn]
+	index := waiterIndex(queue, requestID)
+	ahead := len(queue)
+	if index >= 0 {
+		ahead = index
 	}
+	grantName, grantIP, eligible := firstEligibleIdle(function, fs.dependentContainers)
+	if eligible > ahead && grantName != "" {
+		delete(function.idleReplicas, grantName)
+		delete(function.idleReplicasTs, grantName)
+		function.activeReplicas[grantName] = grantIP
+		fs.replicaWaiters[fn] = removeWaiter(queue, requestID)
+		log.Printf("[Invoke] REPLICA_GRANT requestID=%s function=%s replica=%s ip=%s ahead=%d eligible=%d", requestID, fn, grantName, grantIP, ahead, eligible)
+		return grantName, grantIP, true, nil
+	}
+	if index < 0 && requestID != "" {
+		fs.replicaWaiters[fn] = append(queue, requestID)
+		log.Printf("[Invoke] REPLICA_WAIT requestID=%s function=%s ahead=%d eligible=%d", requestID, fn, ahead, eligible)
+	}
+	return "", "", false, nil
+}
 
-	// Get first available replica
-	var name string
-	var ip string
-	for k, v := range function.idleReplicas {
-		ip = v
-		if contains(fs.dependentContainers, ip) {
-			continue
-		} else {
-			name = k
-			break
+// AbandonReplicaWait removes one request from the generic idle queue. A
+// cancellation before the grant calls this once. A grant already removed it.
+func (fs *FunctionStore) AbandonReplicaWait(fn, requestID string) {
+	if fs == nil || requestID == "" {
+		return
+	}
+	fs.dfMu.Lock()
+	defer fs.dfMu.Unlock()
+	if fs.replicaWaiters == nil {
+		return
+	}
+	fs.replicaWaiters[fn] = removeWaiter(fs.replicaWaiters[fn], requestID)
+}
+
+func waiterIndex(queue []string, requestID string) int {
+	for i, id := range queue {
+		if id == requestID {
+			return i
 		}
 	}
+	return -1
+}
 
-	// A direct-reserved replica keeps the predecessor object for the
-	// dependent call. Another namespace waits for a replica that is not
-	// reserved. Reclaiming it would overwrite that object, and creating
-	// another replica would pass the deployed budget.
-	if name == "" {
-		return "", "", false, nil
+func removeWaiter(queue []string, requestID string) []string {
+	if requestID == "" {
+		return queue
 	}
+	kept := queue[:0]
+	for _, id := range queue {
+		if id != requestID {
+			kept = append(kept, id)
+		}
+	}
+	return kept
+}
 
-	// Move replica from idle to active
-	delete(function.idleReplicas, name)
-	delete(function.idleReplicasTs, name)
-	function.activeReplicas[name] = ip
-
-	return name, ip, true, nil
+func firstEligibleIdle(function *Function, reserved []string) (string, string, int) {
+	if function == nil {
+		return "", "", 0
+	}
+	name, ip := "", ""
+	eligible := 0
+	for replicaName, replicaIP := range function.idleReplicas {
+		if contains(reserved, replicaIP) {
+			continue
+		}
+		eligible++
+		if name == "" {
+			name, ip = replicaName, replicaIP
+		}
+	}
+	return name, ip, eligible
 }
 
 // RecordInvocationDetails records the association between functionName, vDAGID, sequenceID, and containerIP
