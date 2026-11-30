@@ -31,6 +31,7 @@ import (
 	// "github.com/openfaas/faas-provider/proxy"
 
 	"github.gatech.edu/faasedge/fecore/pkg/provider/handlers"
+	"github.gatech.edu/faasedge/fecore/pkg/provider/tracecap"
 	"github.gatech.edu/faasedge/fecore/pkg/timec"
 )
 
@@ -262,6 +263,7 @@ func NewHandlerFunc(config types.FaaSConfig, resolver *handlers.InvokeResolver, 
 
 // proxyRequest handles the actual resolution of and then request to the function service.
 func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient *http.Client, resolver functionResolver, fs *handlers.FunctionStore) {
+	tracecap.Emit("handler_entry", "", originalReq.Header.Get("workflowID"), originalReq.Header.Get("vDAGID"), originalReq.Header.Get("sequence"), "", "")
 	/* Begin function replica setup */
 	fnSetupStart := time.Now()
 	// The detached execution deadline is this instant plus the provider
@@ -326,10 +328,12 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	// after this request's body has been consumed; otherwise a canceled caller
 	// leaves the resolver blocked until the 60s deadline.
 	var bodyBytes []byte
+	tracecap.Emit("body_read_begin", "", workflowID, vDAGID, sequenceID, "", "")
 	if originalReq.Body != nil {
 		bodyBytes, _ = io.ReadAll(originalReq.Body)
 		originalReq.Body.Close()
 	}
+	tracecap.Emit("body_read_end", "", workflowID, vDAGID, sequenceID, "", "")
 
 	// Accept is before replica resolution, so provider queue time stays inside
 	// the interval the function measures to its first timestamp.
@@ -343,7 +347,9 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	if hold, ok := handlers.SoleHoldFromRequest(bodyBytes, stateLocation); ok {
 		ctx = handlers.ContextWithSoleHold(ctx, hold)
 	}
+	tracecap.Emit("resolve_begin", requestID, workflowID, vDAGID, sequenceID, "", "")
 	functionAddr, coldStart, isInitialized, resolveErr := resolver.Resolve(functionName, requestID, dependencies, vDAGID, sequenceID, releaseLocalState, reserveLocalState, dataCentricDependency, ctx)
+	tracecap.Emit("resolve_end", requestID, workflowID, vDAGID, sequenceID, "", "")
 	var replicaReleased bool
 	var quarantined bool
 	// phase: 0 not dispatched, 1 upstream call in flight or running, 2 finished.
@@ -611,6 +617,7 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	if response.Body != nil {
 		functionBody, err = io.ReadAll(response.Body)
 		response.Body.Close()
+		tracecap.Emit("function_body_done", requestID, workflowID, vDAGID, sequenceID, "", ip)
 		if err != nil {
 			quarantined = true
 			replicaReleased = true
@@ -642,6 +649,7 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	if proxyReq != nil && proxyReq.URL != nil {
 		replicaReleased = true
 		err = fs.ReleaseReplica(functionName, ip, requestID, vDAGID, sequenceID)
+		tracecap.Emit("physical_release", requestID, workflowID, vDAGID, sequenceID, "", ip)
 		if err != nil {
 			log.Printf("[function_proxy] Unable to update function replica status '%s': %s\n", proxyReq.URL.String(), err.Error())
 			httputil.Errorf(w, http.StatusInternalServerError, "Can't reach service for '%s'", functionName)
@@ -674,10 +682,12 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 		setProxyBudgetHeaders(w.Header(), attempts, connectionRetries, proxyStart)
 		log.Printf("[function_proxy] budget requestID=%s attempts=%d retries=%d retry_ms=%d", requestID, attempts, connectionRetries, time.Since(proxyStart).Milliseconds())
 
+		tracecap.Emit("response_header", requestID, workflowID, vDAGID, sequenceID, "", ip)
 		w.WriteHeader(response.StatusCode)
 		if len(functionBody) > 0 {
 			_, _ = w.Write(functionBody)
 		}
+		tracecap.Emit("response_write", requestID, workflowID, vDAGID, sequenceID, "", ip)
 	}
 }
 

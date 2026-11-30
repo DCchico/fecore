@@ -13,6 +13,7 @@ import (
 	"github.com/containerd/containerd"
 	gocni "github.com/containerd/go-cni"
 	fecore "github.gatech.edu/faasedge/fecore/pkg"
+	"github.gatech.edu/faasedge/fecore/pkg/provider/tracecap"
 	"github.gatech.edu/faasedge/fecore/pkg/semaphore"
 	"github.gatech.edu/faasedge/fecore/pkg/timec"
 )
@@ -136,6 +137,7 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 					return url.URL{}, false, true, err
 				}
 				LogOccupancy("claim", requestID, actualFunctionName, vDAGID, sequenceID, i.fs.ContainerByIP(replicaIP), replicaIP, "claimed")
+				tracecap.Emit("claim", requestID, "", vDAGID, sequenceID, i.fs.ContainerByIP(replicaIP), replicaIP)
 				return *urlRes, coldStart, true, nil
 			} else if !isRunning && containerIP == "" {
 				log.Printf("[Resolve] Dependent container has not been executed yet - SenderVDAG: %s, SenderSeq: %s", dep.SenderVDAG, dep.SenderSeq)
@@ -257,6 +259,7 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 		if hasIdle {
 			coldStart = false
 			log.Printf("[Invoke] Using idle replica '%s' (%s) for Function '%s' <requestID=%s>", replicaName, replicaIP, function.name, requestID)
+			tracecap.Emit("claim", requestID, "", vDAGID, sequenceID, replicaName, replicaIP)
 			break
 		}
 		if i.fs.AtReplicaBudget(actualFunctionName) {
