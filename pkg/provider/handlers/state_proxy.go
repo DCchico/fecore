@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -594,10 +595,13 @@ func objectLimit(prefix string) int {
 func (h *StateProxyHandler) HandleSocialState(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	var req struct {
-		VDAGID string `json:"vdag_id"`
-		Op     string `json:"op"`
-		Prefix string `json:"prefix"`
-		Data   []byte `json:"data"`
+		VDAGID      string `json:"vdag_id"`
+		Op          string `json:"op"`
+		Prefix      string `json:"prefix"`
+		Data        []byte `json:"data"`
+		Incarnation string `json:"incarnation"`
+		Version     int    `json:"version"`
+		Reset       bool   `json:"reset"`
 	}
 	if r.Method == "GET" {
 		req.VDAGID = r.URL.Query().Get("vdag_id")
@@ -636,6 +640,23 @@ func (h *StateProxyHandler) HandleSocialState(w http.ResponseWriter, r *http.Req
 		}
 		json.NewEncoder(w).Encode(StateResponse{Success: true, Data: raw[8 : 8+size]})
 	case "put":
+		if prefix == "sn" {
+			if version, versioned := socialDocumentVersion(req.Data); versioned {
+				fence, fenceErr := readSocialFence(path + ".fence")
+				if fenceErr != nil {
+					h.sendErrorResponse(w, "social state write failed", fenceErr)
+					return
+				}
+				if req.Incarnation != "" || fence != nil {
+					if err := commitSocialDocument(path, req.Data, req.Incarnation, version, req.Reset); err != nil {
+						h.sendErrorResponse(w, "social state write failed", err)
+						return
+					}
+					json.NewEncoder(w).Encode(StateResponse{Success: true})
+					return
+				}
+			}
+		}
 		if len(req.Data) > maxBytes {
 			message := fmt.Sprintf("state exceeds %d bytes", maxBytes)
 			if prefix == "sn" {
@@ -659,6 +680,96 @@ func (h *StateProxyHandler) HandleSocialState(w http.ResponseWriter, r *http.Req
 
 // Publish a complete immutable copy. Local readers and direct-cache stamps
 // must never observe a truncated prefix or an in-place partially written body.
+func socialDocumentVersion(data []byte) (int, bool) {
+	if len(data) == 0 || data[0] != '{' {
+		return 0, false
+	}
+	var doc struct {
+		Version *int `json:"version"`
+	}
+	if json.Unmarshal(data, &doc) != nil || doc.Version == nil {
+		return 0, false
+	}
+	return *doc.Version, true
+}
+
+type socialFence struct {
+	Incarnation string `json:"incarnation"`
+	Version     int    `json:"version"`
+}
+
+// commitSocialDocument orders Social timeline versions inside one incarnation.
+// BFS and federation objects do not use this path. Container generation is not a version.
+func commitSocialDocument(path string, document []byte, incarnation string, version int, reset bool) error {
+	if len(document) > 1<<20 {
+		return fmt.Errorf("social state exceeds 1MiB")
+	}
+	lockFile, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0666)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+	if err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+	current, err := readSocialFence(path + ".fence")
+	if err != nil {
+		return err
+	}
+	if incarnation == "" {
+		return fmt.Errorf("missing state incarnation")
+	}
+	if current != nil && incarnation != current.Incarnation && !reset {
+		return fmt.Errorf("foreign state incarnation")
+	}
+	if current != nil && incarnation == current.Incarnation && !reset {
+		if version < current.Version {
+			return fmt.Errorf("superseded version %d", version)
+		}
+		if version == current.Version {
+			existing, readErr := os.ReadFile(path)
+			if readErr == nil && len(existing) >= 8 {
+				size := int(binary.LittleEndian.Uint64(existing[:8]))
+				if 8+size <= len(existing) && bytes.Equal(existing[8:8+size], document) {
+					return nil
+				}
+			}
+			return fmt.Errorf("conflicting version %d", version)
+		}
+	}
+	buf := make([]byte, 8+len(document))
+	binary.LittleEndian.PutUint64(buf[:8], uint64(len(document)))
+	copy(buf[8:], document)
+	if err = publishSocialCopy(path, buf); err != nil {
+		return err
+	}
+	return writeSocialFence(path+".fence", socialFence{Incarnation: incarnation, Version: version})
+}
+
+func readSocialFence(path string) (*socialFence, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var fence socialFence
+	if err = json.Unmarshal(raw, &fence); err != nil {
+		return nil, err
+	}
+	return &fence, nil
+}
+
+func writeSocialFence(path string, fence socialFence) error {
+	raw, err := json.Marshal(fence)
+	if err != nil {
+		return err
+	}
+	return publishSocialCopy(path, raw)
+}
+
 func publishSocialCopy(path string, data []byte) error {
 	temporary, err := os.CreateTemp("/dev/shm", "state-publish-*")
 	if err != nil {
