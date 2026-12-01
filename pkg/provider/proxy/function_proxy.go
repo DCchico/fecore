@@ -31,6 +31,7 @@ import (
 	// "github.com/openfaas/faas-provider/proxy"
 
 	"github.gatech.edu/faasedge/fecore/pkg/provider/handlers"
+	"github.gatech.edu/faasedge/fecore/pkg/provider/observe"
 	"github.gatech.edu/faasedge/fecore/pkg/timec"
 )
 
@@ -271,6 +272,15 @@ func NewHandlerFunc(config types.FaaSConfig, resolver *handlers.InvokeResolver, 
 func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient *http.Client, resolver functionResolver, fs *handlers.FunctionStore) {
 	/* Begin function replica setup */
 	fnSetupStart := time.Now()
+	var trace *observe.Record
+	if observe.Enabled() {
+		trace = observe.New()
+		trace.SetEnter(fnSetupStart)
+		defer func() {
+			trace.SetRelease(time.Now())
+			observe.Emit(trace)
+		}()
+	}
 	// The detached execution deadline is this instant plus the provider
 	// budget. Resolver waiting is inside it.
 	providerDeadline := upstreamDeadline(fnSetupStart)
@@ -337,6 +347,9 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 		bodyBytes, _ = io.ReadAll(originalReq.Body)
 		originalReq.Body.Close()
 	}
+	if trace != nil {
+		trace.SetBody(time.Now())
+	}
 
 	// Accept is before replica resolution, so provider queue time stays inside
 	// the interval the function measures to its first timestamp.
@@ -350,7 +363,24 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	if hold, ok := handlers.SoleHoldFromRequest(bodyBytes, stateLocation); ok {
 		ctx = handlers.ContextWithSoleHold(ctx, hold)
 	}
+	if trace != nil {
+		trace.ControllerID = firstRequestID
+		trace.ProviderID = requestID
+		trace.Function = functionName
+		trace.Workflow = workflowID
+		trace.VDAG = vDAGID
+		trace.Seq = sequenceID
+		trace.SetBind(time.Now())
+		trace.SetClaimStart(time.Now())
+		ctx = observe.With(ctx, trace)
+	}
 	functionAddr, coldStart, isInitialized, resolveErr := resolver.Resolve(functionName, requestID, dependencies, vDAGID, sequenceID, releaseLocalState, reserveLocalState, dataCentricDependency, ctx)
+	if trace != nil {
+		trace.SetClaimEnd(time.Now())
+		if trace.Container == "" && functionAddr.Host != "" {
+			trace.Container = strings.Split(functionAddr.Host, ":")[0]
+		}
+	}
 	var replicaReleased bool
 	var quarantined bool
 	// phase: 0 not dispatched, 1 upstream call in flight or running, 2 finished.
@@ -424,6 +454,9 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	var proxyReq *http.Request
 	var err error
 	fnExecStart := time.Now()
+	if trace != nil {
+		trace.SetDispatch(fnExecStart)
+	}
 	totalConnectTime = -1
 	backoff := baseBackoff
 	var wroteNs atomic.Int64
@@ -618,6 +651,9 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	if response.Body != nil {
 		functionBody, err = io.ReadAll(response.Body)
 		response.Body.Close()
+		if trace != nil {
+			trace.SetResponse(time.Now())
+		}
 		if err != nil {
 			quarantined = true
 			replicaReleased = true

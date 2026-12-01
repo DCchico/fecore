@@ -13,9 +13,22 @@ import (
 	"github.com/containerd/containerd"
 	gocni "github.com/containerd/go-cni"
 	fecore "github.gatech.edu/faasedge/fecore/pkg"
+	"github.gatech.edu/faasedge/fecore/pkg/provider/observe"
 	"github.gatech.edu/faasedge/fecore/pkg/semaphore"
 	"github.gatech.edu/faasedge/fecore/pkg/timec"
 )
+
+func tracedSleep(ctx context.Context, d time.Duration) bool {
+	if !observe.Enabled() {
+		return sleepWithin(ctx, d)
+	}
+	started := time.Now()
+	ok := sleepWithin(ctx, d)
+	if rec := observe.From(ctx); rec != nil {
+		rec.AddSleep(time.Since(started))
+	}
+	return ok
+}
 
 // sleepWithin waits for d or for ctx to end. A false result means the caller
 // must stop: the request deadline or client cancellation already fired.
@@ -105,6 +118,9 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 
 	// Handle dependencies if provided
 	if len(dependencies) > 0 {
+		if rec := observe.From(ctx); rec != nil {
+			rec.Path = "named_owner"
+		}
 		dep := dependencies[0]
 		log.Printf("[Resolve] Handling dependency direct mode - SenderVDAG: %s, SenderSeq: %s", dep.SenderVDAG, dep.SenderSeq)
 		for {
@@ -124,6 +140,9 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 				log.Printf("[Resolve] Using idle dependent container %s - SenderVDAG: %s, SenderSeq: %s", containerIP, dep.SenderVDAG, dep.SenderSeq)
 				// Use the idle container
 				replicaIP := containerIP
+				if rec := observe.From(ctx); rec != nil {
+					rec.Container = replicaIP
+				}
 				coldStart := false
 				i.fs.RecordInvocationDetails(functionName, vDAGID, sequenceID, replicaIP, releaseLocalState, reserveLocalState)
 				i.noteDirectHold(ctx, replicaIP)
@@ -139,19 +158,22 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 				return *urlRes, coldStart, true, nil
 			} else if !isRunning && containerIP == "" {
 				log.Printf("[Resolve] Dependent container has not been executed yet - SenderVDAG: %s, SenderSeq: %s", dep.SenderVDAG, dep.SenderSeq)
-				if !sleepWithin(ctx, 10*time.Millisecond) {
+				if !tracedSleep(ctx, 10*time.Millisecond) {
 					log.Printf("[Resolve] dependency wait canceled requestID=%s err=%v", requestID, ctx.Err())
 					return url.URL{}, false, false, fmt.Errorf("dependency wait canceled: %w", ctx.Err())
 				}
 			} else {
 				log.Printf("[Resolve] Dependent container %s is running - SenderVDAG: %s, SenderSeq: %s", containerIP, dep.SenderVDAG, dep.SenderSeq)
-				if !sleepWithin(ctx, 3*time.Millisecond) {
+				if !tracedSleep(ctx, 3*time.Millisecond) {
 					log.Printf("[Resolve] dependency wait canceled requestID=%s err=%v", requestID, ctx.Err())
 					return url.URL{}, false, false, fmt.Errorf("dependency wait canceled: %w", ctx.Err())
 				}
 			}
 		}
 	} else if dataCentricDependency != "" {
+		if rec := observe.From(ctx); rec != nil && rec.Path == "" {
+			rec.Path = "data_centric"
+		}
 		log.Printf("[Resolve] Handling data-centric dependency - dataCentricDependency: %s", dataCentricDependency)
 		var sem *semaphore.Semaphore
 		var err error
@@ -190,7 +212,7 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 						log.Printf("[Resolve] Semaphore %s not yet created, waiting...", semName)
 						nextLog = time.Now().Add(time.Second)
 					}
-					if !sleepWithin(ctx, 20*time.Millisecond) {
+					if !tracedSleep(ctx, 20*time.Millisecond) {
 						log.Printf("[Resolve] data-centric wait canceled requestID=%s err=%v", requestID, ctx.Err())
 						return url.URL{}, false, false, fmt.Errorf("data-centric wait canceled: %w", ctx.Err())
 					}
@@ -261,14 +283,18 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 		}
 		if i.fs.AtReplicaBudget(actualFunctionName) {
 			if hold, ok := i.fs.NextIdleSoleHold(actualFunctionName); ok {
+				matStart := time.Now()
 				outcome := i.materialize(ctx, hold)
+				if rec := observe.From(ctx); rec != nil {
+					rec.AddMaterialize(time.Since(matStart))
+				}
 				i.fs.CompleteSolePublication(hold, outcome.Status, outcome.Version)
 				if outcome.Status == "published" || outcome.Status == "backed" {
 					continue
 				}
 			}
 			log.Printf("[Invoke] no eligible replica for Function '%s' within the deployed budget; waiting <requestID=%s>", function.name, requestID)
-			if !sleepWithin(ctx, 10*time.Millisecond) {
+			if !tracedSleep(ctx, 10*time.Millisecond) {
 				i.fs.AbandonReplicaWait(actualFunctionName, requestID)
 				return url.URL{}, false, false, fmt.Errorf("no eligible replica: %w", ctx.Err())
 			}
@@ -278,6 +304,18 @@ func (i *InvokeResolver) Resolve(functionName string, requestID string, dependen
 		coldStart = true
 		log.Printf("[Invoke] Creating new replica for Function '%s' <requestID=%s>", function.name, requestID)
 		break
+	}
+	if rec := observe.From(ctx); rec != nil {
+		if rec.Path == "" {
+			rec.Path = "generic"
+		}
+		if idle, ok := observe.TakeIdle(requestID); ok {
+			rec.WaitersAhead = idle.Ahead
+			rec.EligibleIdle = idle.Eligible
+			rec.SoleHolds = idle.Sole
+		}
+		rec.Container = replicaIP
+		rec.ColdStart = !hasIdle
 	}
 
 	if !hasIdle {

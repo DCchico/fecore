@@ -14,6 +14,7 @@ import (
 	"github.com/containerd/containerd/namespaces"
 	gocni "github.com/containerd/go-cni"
 	fecore "github.gatech.edu/faasedge/fecore/pkg"
+	"github.gatech.edu/faasedge/fecore/pkg/provider/observe"
 	"github.gatech.edu/faasedge/fecore/pkg/provider/storage"
 	"github.gatech.edu/faasedge/fecore/pkg/timec"
 )
@@ -752,12 +753,14 @@ func (fs *FunctionStore) GetIdleReplicaAtomic(fn string, requestID string) (stri
 		function.activeReplicas[grantName] = grantIP
 		fs.replicaWaiters[fn] = removeWaiter(queue, requestID)
 		log.Printf("[Invoke] REPLICA_GRANT requestID=%s function=%s replica=%s ip=%s ahead=%d eligible=%d", requestID, fn, grantName, grantIP, ahead, eligible)
+		observe.NoteIdle(requestID, ahead, eligible, len(fs.soleHolds))
 		return grantName, grantIP, true, nil
 	}
 	if index < 0 && requestID != "" {
 		fs.replicaWaiters[fn] = append(queue, requestID)
 		log.Printf("[Invoke] REPLICA_WAIT requestID=%s function=%s ahead=%d eligible=%d", requestID, fn, ahead, eligible)
 	}
+	observe.NoteIdle(requestID, ahead, eligible, len(fs.soleHolds))
 	return "", "", false, nil
 }
 
