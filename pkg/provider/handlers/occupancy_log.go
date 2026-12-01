@@ -21,6 +21,7 @@ func LogOccupancy(kind, requestID, functionName, vdag, seq, containerID, ip, out
 	_ = unix.ClockGettime(unix.CLOCK_REALTIME, &wall)
 	log.Printf("OCCUPANCY kind=%s mono_ns=%d realtime_ns=%d request_id=%s function=%s vdag=%s seq=%s container=%s ip=%s outcome=%s memory_current=%s",
 		kind, mono.Nano(), wall.Nano(), requestID, functionName, vdag, seq, containerID, ip, outcome, readMemoryCurrent(containerID))
+	noteOccupancy(kind)
 }
 
 // readMemoryCurrent reads the leaf cgroup usage. A missing file stays missing

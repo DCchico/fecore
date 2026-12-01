@@ -145,6 +145,7 @@ func makeProviderCmd() *cobra.Command {
 		}
 
 		bootstrap.Router().HandleFunc("/timec", handlers.MakeMetricsHandler(fs))
+		bootstrap.Router().HandleFunc("/system/social-publication", handlers.MakeSocialPublicationHandler(fs))
 		bootstrap.Router().HandleFunc("/ipam", handlers.MakeIPAMHandler(fs))
 		bootstrap.Router().HandleFunc("/workflow", handlers.MakeWorkflowHandler())
 

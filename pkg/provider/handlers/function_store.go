@@ -66,13 +66,18 @@ type FunctionStore struct {
 	dependentContainers []string // Dependent containers by IP
 	// warmReady is one successful readiness observation per container name.
 	// It is not a new monitor: deletion, idle expiry, and quarantine drop it.
-	warmReady  map[string]struct{}
-	soleHolds  map[string]SoleHold
-	extraHolds map[string][]SoleHold
-	soleLease  map[string]SoleHold
-	generation map[string]uint64
-	nextLease  uint64
-	soleBusy   map[string]bool
+	warmReady        map[string]struct{}
+	soleHolds        map[string]SoleHold
+	extraHolds       map[string][]SoleHold
+	soleLease        map[string]SoleHold
+	generation       map[string]uint64
+	nextLease        uint64
+	publicationEpoch uint64
+	pubSeq           uint64
+	tickets          map[string]*publicationRecord
+	backedVersion    map[string]int
+	holdSince        map[string]time.Time
+	soleBusy         map[string]bool
 	// replicaWaiters is the generic idle-replica queue. Arrival order is the
 	// order of the first unsuccessful budget wait, not HTTP dispatch order.
 	// A later caller cannot take the last eligible replica while an earlier
@@ -157,6 +162,7 @@ func InitFunctionStore(storageManager storage.StorageManager) (*FunctionStore, e
 
 	// Get Fecore outbound IP
 	fs.fecorePort = 8081
+	fs.publicationEpoch = nextPublicationEpoch()
 	fs.fecoreIP, err = getLocalIP()
 	if err != nil {
 		log.Println("Error getting IP address:", err)

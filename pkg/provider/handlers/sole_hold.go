@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -25,6 +26,7 @@ type SoleHold struct {
 	Container  string
 	Lease      string
 	Generation uint64
+	Epoch      uint64
 	Done       bool
 	Unknown    bool
 }
@@ -158,6 +160,7 @@ func (fs *FunctionStore) NoteSoleHold(hold SoleHold) {
 	fs.dfMu.Lock()
 	defer fs.dfMu.Unlock()
 	fs.ensureSoleMaps()
+	fs.ensurePublicationLocked()
 	if lease, busy := fs.soleLease[hold.IP]; busy && !lease.Done && lease.StateKey == hold.StateKey {
 		return
 	}
@@ -167,6 +170,14 @@ func (fs *FunctionStore) NoteSoleHold(hold SoleHold) {
 	if hold.Generation == 0 {
 		hold.Generation = fs.generation[hold.IP]
 	}
+	if hold.Epoch == 0 {
+		hold.Epoch = fs.publicationEpoch
+	}
+	// A publication that already committed this version, or a newer hold,
+	// must not be replaced by a late or stale registration.
+	if fs.obsoleteHoldLocked(hold) || fs.keepNewerHoldLocked(hold) {
+		return
+	}
 	if current, ok := fs.soleHolds[hold.IP]; ok && current.StateKey != "" && current.StateKey != hold.StateKey {
 		fs.extraHolds[hold.IP] = appendUniqueHold(fs.extraHolds[hold.IP], hold)
 	} else {
@@ -175,6 +186,7 @@ func (fs *FunctionStore) NoteSoleHold(hold SoleHold) {
 	if !contains(fs.dependentContainers, hold.IP) {
 		fs.dependentContainers = append(fs.dependentContainers, hold.IP)
 	}
+	fs.holdSince[hold.IP+"\x00"+hold.StateKey] = time.Now()
 }
 
 func appendUniqueHold(list []SoleHold, hold SoleHold) []SoleHold {
@@ -302,6 +314,7 @@ func (fs *FunctionStore) CompleteSolePublication(lease SoleHold, status string, 
 }
 
 func (fs *FunctionStore) dropKeyLocked(ip, stateKey string) {
+	fs.noteHoldReleasedLocked(ip, stateKey)
 	if hold, ok := fs.soleHolds[ip]; ok && hold.StateKey == stateKey {
 		delete(fs.soleHolds, ip)
 		if next := fs.extraHolds[ip]; len(next) > 0 {
@@ -507,6 +520,12 @@ func MaterializeSoleCopy(ctx context.Context, hold SoleHold) PublicationOutcome 
 	// The timeline image copies these headers over the JSON fields.
 	req.Header.Set("state-location", "shared_memory")
 	req.Header.Set("dependent-state-location", "direct")
+	if hold.Epoch > 0 {
+		req.Header.Set("X-Publication-Epoch", strconv.FormatUint(hold.Epoch, 10))
+	}
+	if hold.Generation > 0 {
+		req.Header.Set("X-Publication-Generation", strconv.FormatUint(hold.Generation, 10))
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return PublicationOutcome{Status: "unknown"}

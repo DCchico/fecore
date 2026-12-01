@@ -350,7 +350,9 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 	if hold, ok := handlers.SoleHoldFromRequest(bodyBytes, stateLocation); ok {
 		ctx = handlers.ContextWithSoleHold(ctx, hold)
 	}
+	ctx = handlers.WithPublicationBox(ctx)
 	functionAddr, coldStart, isInitialized, resolveErr := resolver.Resolve(functionName, requestID, dependencies, vDAGID, sequenceID, releaseLocalState, reserveLocalState, dataCentricDependency, ctx)
+	publication, hasPublication := handlers.PublicationTicketFromContext(ctx)
 	var replicaReleased bool
 	var quarantined bool
 	// phase: 0 not dispatched, 1 upstream call in flight or running, 2 finished.
@@ -466,6 +468,16 @@ func proxyRequest(w http.ResponseWriter, originalReq *http.Request, proxyClient 
 			return
 		}
 		proxyReq.Header.Set("X-Provider-Accept-Realtime-Ns", strconv.FormatInt(acceptAt.UnixNano(), 10))
+		if hasPublication {
+			proxyReq.Header.Set("X-Publication-Ticket", publication.ID)
+			proxyReq.Header.Set("X-Publication-Epoch", strconv.FormatUint(publication.Epoch, 10))
+			proxyReq.Header.Set("X-Publication-Generation", strconv.FormatUint(publication.Generation, 10))
+			proxyReq.Header.Set("X-Container-IP", publication.IP)
+			proxyReq.Header.Set("X-Container-Name", publication.Container)
+			if ack := fs.PublicationAckURL(); ack != "" {
+				proxyReq.Header.Set("X-Publication-Ack", ack)
+			}
+		}
 
 		// Same absolute deadline for every attempt. This does not add
 		// responseTimeout again after the resolver wait.

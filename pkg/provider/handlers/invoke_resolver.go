@@ -32,6 +32,7 @@ func sleepWithin(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	case <-timer.C:
+		noteResolverSleep(d)
 		return true
 	}
 }
@@ -322,17 +323,34 @@ func (i *InvokeResolver) noteDirectHold(ctx context.Context, ip string) {
 		return
 	}
 	hold.IP = ip
+	if i.fs != nil {
+		hold.Container = i.fs.ContainerByIP(ip)
+	}
+	ticket, issued := i.fs.RegisterPublicationTicket(hold)
 	i.fs.NoteSoleHold(hold)
+	if !issued {
+		return
+	}
+	box, _ := ctx.Value(publicationBoxKey{}).(*publicationBox)
+	if box == nil {
+		return
+	}
+	box.Ticket = ticket
+	box.OK = true
 }
 
 func (i *InvokeResolver) materialize(ctx context.Context, hold SoleHold) PublicationOutcome {
+	started := time.Now()
+	var outcome PublicationOutcome
 	if ctx.Err() != nil {
-		return PublicationOutcome{Status: "unknown"}
+		outcome = PublicationOutcome{Status: "unknown"}
+	} else if i.materializeFn != nil {
+		outcome = i.materializeFn(ctx, hold)
+	} else {
+		outcome = MaterializeSoleCopy(ctx, hold)
 	}
-	if i.materializeFn != nil {
-		return i.materializeFn(ctx, hold)
-	}
-	return MaterializeSoleCopy(ctx, hold)
+	noteMaterialize(time.Since(started))
+	return outcome
 }
 
 func getNamespace(name, defaultNamespace string) string {
