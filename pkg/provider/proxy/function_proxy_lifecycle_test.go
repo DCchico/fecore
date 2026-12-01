@@ -225,11 +225,17 @@ func TestDirectPythonListenerIsReadyWithoutTheWatchdogUpstream(t *testing.T) {
 }
 
 func TestPublishedSharedMemoryReleasesTheHold(t *testing.T) {
-	if publishedToSharedMemory([]byte(`{"ok":true,"access":"direct","publish_bytes":0}`)) {
+	if publishedToSharedMemory([]byte(`{"ok":true,"access":"direct","publish_bytes":0,"version":1}`)) {
 		t.Fatal("an in-process direct object was treated as published")
 	}
-	if !publishedToSharedMemory([]byte(`{"ok":true,"access":"shared_memory","publish_bytes":120}`)) {
+	if !publishedToSharedMemory([]byte(`{"ok":true,"access":"direct","publish_bytes":5873,"version":2}`)) {
+		t.Fatal("a direct read that wrote shared memory was ignored")
+	}
+	if !publishedToSharedMemory([]byte(`{"ok":true,"access":"shared_memory","publish_bytes":120,"version":1}`)) {
 		t.Fatal("a shared-memory publication kept the direct hold")
+	}
+	if publishedToSharedMemory([]byte(`{"ok":true,"access":"redis-object","publish_bytes":120,"version":1}`)) {
+		t.Fatal("publish_bytes without the shared-memory contract was treated as publication")
 	}
 	if publishedToSharedMemory([]byte(`not-json`)) {
 		t.Fatal("a non-json body released the hold")

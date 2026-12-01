@@ -161,6 +161,12 @@ func (fs *FunctionStore) NoteSoleHold(hold SoleHold) {
 	if lease, busy := fs.soleLease[hold.IP]; busy && !lease.Done && lease.StateKey == hold.StateKey {
 		return
 	}
+	if fs.generation[hold.IP] == 0 {
+		fs.generation[hold.IP] = 1
+	}
+	if hold.Generation == 0 {
+		hold.Generation = fs.generation[hold.IP]
+	}
 	if current, ok := fs.soleHolds[hold.IP]; ok && current.StateKey != "" && current.StateKey != hold.StateKey {
 		fs.extraHolds[hold.IP] = appendUniqueHold(fs.extraHolds[hold.IP], hold)
 	} else {
@@ -354,20 +360,75 @@ func (fs *FunctionStore) quarantineLocked(lease SoleHold) {
 	}
 }
 
-// ReleasePublishedKey drops one acknowledged key. Other sole copies on the
-// same container stay reserved. A version that does not match the hold is ignored.
+// ReleasePublishedKey retires the obsolete hold for this key after the
+// completed call proved that version is in shared memory. Primary and extra
+// holds use the same rule. A newer hold, another key, and a replacement
+// generation stay reserved. An older response cannot clear them.
 func (fs *FunctionStore) ReleasePublishedKey(ip, stateKey string, version int) {
 	fs.dfMu.Lock()
 	defer fs.dfMu.Unlock()
 	fs.ensureSoleMaps()
+	if stateKey == "" || version <= 0 {
+		return
+	}
+	currentGen := fs.generation[ip]
 	if lease, ok := fs.soleLease[ip]; ok && !lease.Done {
+		if lease.StateKey != stateKey || version < lease.Seq || (currentGen != 0 && lease.Generation != currentGen) {
+			return
+		}
+	}
+	if !fs.retireObsoleteLocked(ip, stateKey, version) {
 		return
 	}
-	hold, ok := fs.soleHolds[ip]
-	if ok && hold.StateKey == stateKey && version > 0 && hold.Seq > 0 && hold.Seq != version {
-		return
+	if lease, ok := fs.soleLease[ip]; ok && !lease.Done && lease.StateKey == stateKey && version >= lease.Seq && lease.Generation == currentGen {
+		fs.returnIdleLocked(lease)
+		delete(fs.soleLease, ip)
 	}
-	fs.dropKeyLocked(ip, stateKey)
+}
+
+func (fs *FunctionStore) retireObsoleteLocked(ip, stateKey string, version int) bool {
+	currentGen := fs.generation[ip]
+	obsolete := func(hold SoleHold) bool {
+		if hold.StateKey != stateKey || version < hold.Seq {
+			return false
+		}
+		if hold.Generation != 0 && currentGen != 0 && hold.Generation != currentGen {
+			return false
+		}
+		return true
+	}
+	if hold, ok := fs.soleHolds[ip]; ok && hold.StateKey == stateKey {
+		if !obsolete(hold) {
+			return false
+		}
+		delete(fs.soleHolds, ip)
+		if next := fs.extraHolds[ip]; len(next) > 0 {
+			fs.soleHolds[ip] = next[0]
+			fs.extraHolds[ip] = next[1:]
+		}
+		if !fs.hasAnyHoldLocked(ip) && contains(fs.dependentContainers, ip) {
+			fs.dependentContainers = remove(fs.dependentContainers, ip)
+		}
+		return true
+	}
+	list := append([]SoleHold(nil), fs.extraHolds[ip]...)
+	kept := make([]SoleHold, 0, len(list))
+	retired := false
+	for _, item := range list {
+		if item.StateKey == stateKey && obsolete(item) {
+			retired = true
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if !retired {
+		return false
+	}
+	fs.extraHolds[ip] = kept
+	if !fs.hasAnyHoldLocked(ip) && contains(fs.dependentContainers, ip) {
+		fs.dependentContainers = remove(fs.dependentContainers, ip)
+	}
+	return true
 }
 
 func materializeReadOp(stateType string) string {

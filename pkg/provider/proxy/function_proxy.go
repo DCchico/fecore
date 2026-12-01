@@ -133,16 +133,23 @@ func invocationReady(ctx context.Context, functionAddr url.URL) (bool, bool) {
 
 func publishedToSharedMemory(body []byte) bool {
 	var doc struct {
+		OK           bool   `json:"ok"`
 		Access       string `json:"access"`
 		PublishBytes int    `json:"publish_bytes"`
+		Version      int    `json:"version"`
 	}
-	if json.Unmarshal(body, &doc) != nil {
+	if json.Unmarshal(body, &doc) != nil || !doc.OK || doc.Version <= 0 || doc.PublishBytes <= 0 {
 		return false
 	}
-	if doc.Access == "direct" || doc.Access == "" {
+	// access is the input label. A direct read can still write the new
+	// version to shared memory. publish_bytes alone, or an unlabeled body,
+	// is not that contract.
+	switch doc.Access {
+	case "direct", "shared_memory", "remote":
+		return true
+	default:
 		return false
 	}
-	return doc.Access == "shared_memory" || doc.Access == "remote" || doc.PublishBytes > 0
 }
 
 // readyForCall keeps one successful invocationReady result for the container

@@ -372,6 +372,79 @@ func TestFunctionDeleteDropsDirectReservations(t *testing.T) {
 	}
 }
 
+func TestBusinessPublicationRetiresTheObsoleteSameKey(t *testing.T) {
+	fs := newTimelineBudgetStore(t)
+	ip := "10.0.0.9"
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-205-home_timeline", StateType: "home_timeline", Namespace: "user:205", Seq: 1, Keep: true})
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-205-user_timeline", StateType: "user_timeline", Namespace: "user:205", Seq: 1, Keep: true})
+	fs.ReleasePublishedKey(ip, "user-205-home_timeline", 2)
+	if hold, ok := fs.soleHolds[ip]; !ok || hold.StateKey != "user-205-user_timeline" {
+		t.Fatalf("other key was not preserved: %+v ok=%t extras=%+v", hold, ok, fs.extraHolds[ip])
+	}
+	if len(fs.extraHolds[ip]) != 0 {
+		t.Fatalf("obsolete home hold remained %+v", fs.extraHolds[ip])
+	}
+}
+
+func TestStalePublicationKeepsTheNewerHold(t *testing.T) {
+	fs := newTimelineBudgetStore(t)
+	ip := "10.0.0.9"
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-205-home_timeline", StateType: "home_timeline", Namespace: "user:205", Seq: 3, Keep: true})
+	fs.ReleasePublishedKey(ip, "user-205-home_timeline", 2)
+	if hold := fs.soleHolds[ip]; hold.Seq != 3 {
+		t.Fatalf("stale response cleared a newer hold %+v", hold)
+	}
+}
+
+func TestExtraHoldUsesTheSameVersionRule(t *testing.T) {
+	fs := newTimelineBudgetStore(t)
+	ip := "10.0.0.9"
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-1-home_timeline", StateType: "home_timeline", Namespace: "user:1", Seq: 4, Keep: true})
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-205-home_timeline", StateType: "home_timeline", Namespace: "user:205", Seq: 1, Keep: true})
+	fs.ReleasePublishedKey(ip, "user-205-home_timeline", 1)
+	if len(fs.extraHolds[ip]) != 0 {
+		t.Fatalf("published extra hold remained %+v", fs.extraHolds[ip])
+	}
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-205-home_timeline", StateType: "home_timeline", Namespace: "user:205", Seq: 5, Keep: true})
+	fs.ReleasePublishedKey(ip, "user-205-home_timeline", 2)
+	found := false
+	for _, item := range fs.extraHolds[ip] {
+		if item.StateKey == "user-205-home_timeline" && item.Seq == 5 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("stale response cleared the newer extra hold %+v", fs.extraHolds[ip])
+	}
+}
+
+func TestReplacementGenerationIsNotClearedByAnOldResponse(t *testing.T) {
+	fs := newTimelineBudgetStore(t)
+	ip := "10.0.0.9"
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-205-home_timeline", StateType: "home_timeline", Namespace: "user:205", Seq: 1, Keep: true})
+	fs.ReplaceContainer(ip, "timeline-b")
+	fs.ReleasePublishedKey(ip, "user-205-home_timeline", 2)
+	if !fs.hasAnyHoldLocked(ip) {
+		t.Fatal("a previous generation's response cleared the replacement")
+	}
+}
+
+func TestStalePressureAckKeepsTheCurrentOwner(t *testing.T) {
+	fs := newTimelineBudgetStore(t)
+	ip := "10.0.0.9"
+	fs.NoteSoleHold(SoleHold{IP: ip, StateKey: "user-205-home_timeline", StateType: "home_timeline", Namespace: "user:205", Seq: 2, Keep: true})
+	lease, ok := fs.NextIdleSoleHold("timeline")
+	if !ok || lease.Seq != 2 {
+		t.Fatalf("lease %+v ok=%t", lease, ok)
+	}
+	if transition := fs.CompleteSolePublication(lease, "failed", 1); transition == "released" {
+		t.Fatal("a stale pressure acknowledgement released the current owner")
+	}
+	if hold := fs.soleHolds[ip]; hold.Seq != 2 || hold.StateKey != "user-205-home_timeline" {
+		t.Fatalf("current owner changed %+v", hold)
+	}
+}
+
 func newTimelineBudgetStore(t *testing.T) *FunctionStore {
 	t.Helper()
 	fs, err := InitFunctionStore(&memStorage{})
